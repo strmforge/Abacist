@@ -140,6 +140,21 @@ Example client configuration (adjust to your host):
 {"mcpServers": {"abacist": {"command": "abacist-mcp", "args": ["--root", "/path/to/worlds"]}}}
 ```
 
+### Tested hosts
+
+What was actually run, on 2026-11-30. Other MCP clients should work through the plain tools,
+but have not been tried.
+
+| Host | Protocol | Tools | Guides | Long searches |
+|---|---|---|---|---|
+| Claude Code 2.1.332, interactive | 2026-07-28 | all | `abacist_guide`; skills listed | MCP tasks, polled by the host |
+| Claude Code 2.1.332, `claude -p` | 2026-07-28 | all | `abacist_guide` | not tried |
+| Codex CLI 0.172, `codex exec` | 2025-06-18 | all | `abacist_guide` | jobs: start, progress, cancel, result |
+| mcporter 0.12 | 2025-11-25 | all | `abacist_guide` | jobs, with the server kept alive between calls |
+
+In the Claude Code and Codex runs, the model read the basics guide, recorded a small migration
+with the right evidence kinds and sources, and reported the answer with its weakest fact.
+
 ## Command line
 
 For agents that can run commands but not connect to MCP servers, `abacist` offers the same
