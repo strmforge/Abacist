@@ -168,7 +168,8 @@ def _rule_writes(prop: dict[str, Any], writes_of: dict[tuple[str, str], list[str
 
 
 def _rule_reads_seen(bindings: list[dict[str, Any]], prop: dict[str, Any], before: Any,
-                     writes_of: dict[tuple[str, str], list[str]], recorded: set[str]) -> list[tuple[str, str]]:
+                     writes_of: dict[tuple[str, str], list[str]],
+                     recorded: set[str]) -> list[tuple[str, str, bool]]:
     """Reads by the given rule bindings, during one propagation run, that saw a value from
     before the run: the facts the run's outcome rests on.
 
@@ -178,9 +179,11 @@ def _rule_reads_seen(bindings: list[dict[str, Any]], prop: dict[str, Any], befor
     - a recorded value is counted whenever a rule tests it, even if a rule may overwrite it;
     - `exists` and `missing` test absence itself, so they always count;
     - any other test of an unrecorded field fails while the field is empty; if a rule filled
-      it during the run, the empty start only delayed the test, so it is not counted;
+      it during the run, the test is simply repeated with the real value, so it is not counted;
     - a value an effect reads counts only if that rule fired and no earlier hop produced it.
-    `before` is the state the run started from. Returns (ref, op) with op in exists, missing, rule.
+    `before` is the state the run started from. Returns (ref, op, empty_test) with op in
+    exists, missing, rule; `empty_test` marks a test of an unrecorded field that stayed empty
+    for the whole run, which a caller following a path may still see filled later.
     """
     after = prop["finalState"]
     fired: dict[tuple[str, str], int] = {}
@@ -190,7 +193,7 @@ def _rule_reads_seen(bindings: list[dict[str, Any]], prop: dict[str, Any], befor
         fired.setdefault(key, ev["hop"])
         for w in writes_of.get(key, []):
             first_write[w] = min(first_write.get(w, ev["hop"]), ev["hop"])
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, str, bool]] = []
     for b in bindings:
         hop = fired.get((b["rule"], b["relation"]))
         active_ref = f"rel.{b['relation']}.active"
@@ -203,11 +206,13 @@ def _rule_reads_seen(bindings: list[dict[str, Any]], prop: dict[str, Any], befor
             if op is None:                           # read by an effect
                 if hop is None or (r not in recorded and first_write.get(r, hop) < hop):
                     continue
-                out.append((r, "rule"))
+                out.append((r, "rule", False))
             elif op in ("exists", "missing"):
-                out.append((r, op))
-            elif r in recorded or r not in first_write:
-                out.append((r, "rule"))
+                out.append((r, op, False))
+            elif r in recorded:
+                out.append((r, "rule", False))
+            elif r not in first_write:
+                out.append((r, "rule", True))
     return out
 
 
@@ -261,13 +266,18 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     relevant_keys = {(b["rule"], b["relation"]) for b in rules}
     recorded = _recorded(built)
     produced: dict[str, list[str]] = {}
+    empty_tests: list[str] = []
 
     def note_rule_reads(prop: dict[str, Any], before: Any) -> None:
-        # Rules run after every step and see the state after that step's action. A field
-        # they test that nobody recorded counts as "does not hold" for them, which is an
-        # unstated assumption, so it is kept and flagged.
-        for r, op in _rule_reads_seen(rules, prop, before, writes_of, recorded):
-            note(r, op)
+        # Rules run on the recorded state and after every step. A field they test that
+        # nobody recorded counts as "does not hold" for them, an unstated assumption, so it
+        # is flagged, unless something fills it later on the path (checked at the end).
+        for r, op, empty_test in _rule_reads_seen(rules, prop, before, writes_of, recorded):
+            if empty_test:
+                if r not in written and r not in empty_tests:
+                    empty_tests.append(r)
+            else:
+                note(r, op)
         for r, labels in _rule_writes(prop, writes_of, relevant_keys).items():
             for label in labels:
                 if label not in produced.setdefault(r, []):
@@ -278,10 +288,12 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
             for p in c.conditions:
                 for r in _pred_reads(p):
                     note(r, p.op)
-    if not path:
-        # The goal may already hold through the rules, as the planner sees the start.
-        note_rule_reads(propagate(built.state, built.rules), built.state)
-    state = built.state.clone()
+    # The planner applies the rules to the recorded state before the first step.
+    start = propagate(built.state, built.rules)
+    note_rule_reads(start, built.state)
+    for d in _diff_states(built.state, start["finalState"]):
+        written.add(norm_ref(d["ref"]))
+    state = start["finalState"].clone()
     for aid in path:
         a = by_id[aid]
         for p in a.preconditions:
@@ -307,6 +319,8 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
             for p in c.conditions:
                 for r in _pred_reads(p):
                     note(r, p.op)
+    for r in empty_tests:
+        note(r, "rule")                   # skipped by note() if the path filled it after all
     facts = _finish_facts(built, order, absent_ops)
     out: dict[str, Any] = {"facts": facts, "basis": basis_of(facts)}
     derived = [{"ref": r, "producedBy": produced[r]} for r in sorted(produced) if r in needed]
@@ -491,11 +505,11 @@ def _constraint_facts(built: Built, constraints: list[Constraint]) -> dict[str, 
     prop = propagate(built.state, built.rules)        # constraints are judged after the rules
     produced = _rule_writes(prop, writes_of, {(b["rule"], b["relation"]) for b in rules})
     seen = _rule_reads_seen(rules, prop, built.state, writes_of, recorded)
-    for r, op in seen:
+    for r, op, _ in seen:                             # one run: an empty field stays empty
         if r not in order:
             order.append(r)
         absent_ops.setdefault(r, set()).add(op)
-    seen_refs = {r for r, _ in seen}
+    seen_refs = {r for r, _, _ in seen}
     facts = [_describe_support(built, r, absent_ops.get(r, set())) for r in order
              if r != "clock.tick" and not _is_structure(built, r)
              and not (r in produced and r not in recorded and r not in seen_refs)]
@@ -558,12 +572,13 @@ def simulate_summary(
 ) -> dict[str, Any]:
     """Run every legal course of events for `horizon` steps and count how goals turn out."""
     acts = [a for a in built.actions if a.actor not in set(without_actors)]
+    start = _now(built)               # the same starting state the planner uses
     if concurrent:
-        sim = simulate_concurrent(built.state, acts, built.rules, built.constraints,
+        sim = simulate_concurrent(start, acts, built.rules, built.constraints,
                                   horizon=horizon, max_branches=max_branches)
         path_of = lambda b: b["jointPath"]  # noqa: E731
     else:
-        sim = simulate(built.state, acts, built.rules, built.constraints, horizon=horizon,
+        sim = simulate(start, acts, built.rules, built.constraints, horizon=horizon,
                        max_branches=max_branches, memoize_states=True)
         path_of = lambda b: b["actionPath"]  # noqa: E731
     gs = [resolve_goal(built, g) for g in (goals if goals is not None else list(built.goals))]

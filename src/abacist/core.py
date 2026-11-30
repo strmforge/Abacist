@@ -1478,8 +1478,12 @@ def plan(
     else:
         initial_pending_plan = None
 
+    # The search starts from the state the goal and constraints were just checked on: the
+    # initial state with propagation rules applied. Starting from the raw state would hide
+    # rule-derived values from the first action's preconditions.
+    start_state = init_prop["finalState"]
     queue: deque[tuple[WorldState, list[str], list[str], set[str], float, tuple[str, ...]]] = deque([
-        (initial_state.clone(), [], [], set(), 0.0, init_path_pending)
+        (start_state.clone(), [], [], set(), 0.0, init_path_pending)
     ])
 
     def _memo_key(sig: str, used_ids: set[str], path_pending: tuple[str, ...]) -> tuple[Any, ...]:
@@ -1490,7 +1494,7 @@ def plan(
         return (sig, frozenset(used_ids), frozenset(path_pending))
 
     best_cost_seen: dict[tuple[Any, ...], float] = {
-        _memo_key(initial_state.canonical_signature(), set(), init_path_pending): 0.0
+        _memo_key(start_state.canonical_signature(), set(), init_path_pending): 0.0
     }
     found_plans: list[dict[str, Any]] = []
     pending_plans: list[dict[str, Any]] = [initial_pending_plan] if initial_pending_plan else []

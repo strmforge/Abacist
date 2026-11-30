@@ -294,7 +294,8 @@ def plan_concurrent(
                 "plans": [{"jointPath": [], "totalCost": 0.0, "pendingHardPredicates": pend,
                            "hardConstraintsProvenOk": not pend, "finalState": init_prop["finalState"]}],
                 "failureReasonCodes": []}
-    queue = deque([(initial_state.clone(), [], set(), 0.0, tuple(sorted(init_unknown)))])
+    # Start from the state just checked (rules applied), as `plan` does.
+    queue = deque([(init_prop["finalState"].clone(), [], set(), 0.0, tuple(sorted(init_unknown)))])
     seen: dict[tuple[Any, ...], float] = {}
     plans: list[dict[str, Any]] = []
     min_ticks = None

@@ -72,10 +72,11 @@ a decision with unknown facts.
 | `depends_on_assumptions` | at least one fact is assumed, or an unrecorded field was read as absent (by a precondition or by a propagation rule) |
 | `hypothetical` | the answer uses a what-if value |
 
-Facts read by propagation rules that can affect the plan, the goal or a hard constraint count
+Propagation rules are applied to the recorded state before the first step and again after
+every step. Facts they read that can affect the plan, the goal or a hard constraint count
 toward the basis whether or not the rule fired, and a recorded fact counts even when some
-rule could overwrite it. A field nobody recorded is flagged when a rule tests it, unless a
-rule actually filled it during that run; an `exists` or `missing` test always counts. A rule
+rule could overwrite it. A field nobody recorded is flagged when a rule tests it, unless
+something fills it later on the path; an `exists` or `missing` test always counts. A rule
 whose relation stayed inactive was never tested, so only that relation's `active` field
 matters. Values the rules actually produced are listed under `derived`.
 

@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from abacist import StaleRevision, Store, WorldError, build, check_now, missing_facts, reachable, what_if, without_actor
+from abacist import (StaleRevision, Store, WorldError, build, check_now, missing_facts, reachable,
+                     simulate_summary, what_if, without_actor)
 
 
 def claim(cid, ref, value, evidence="observed", source="test fixture", **kw):
@@ -298,6 +299,39 @@ class TestQuestions(unittest.TestCase):
         r = reachable(build(w), "c_on", max_depth=1)
         self.assertEqual(r["basis"], "observed")
         self.assertNotIn("entity.a.trusted", [f["ref"] for f in r["dependsOn"]])
+
+    def _ready_world(self, evidence: str = "observed"):
+        return [
+            {"kind": "entity", "id": "a", "type": "x"},
+            {"kind": "entity", "id": "b", "type": "x"},
+            {"kind": "relation", "id": "ab", "source": "a", "target": "b", "type": "feeds"},
+            claim("c1", "entity.a.approved", True, evidence, "approval record"),
+            {"kind": "rule", "id": "ready", "relation_type": "feeds",
+             "source_when": [["entity.{src}.approved", "eq", True]], "effects": [["entity.{dst}.ready", "set", True]]},
+            {"kind": "action", "id": "deploy", "pre": [["entity.b.ready", "eq", True]],
+             "effects": [["entity.b.deployed", "set", True]]},
+            {"kind": "action", "id": "noop", "effects": [["var.n", "set", 1]]},
+            {"kind": "action", "id": "revoke", "effects": [["entity.a.approved", "set", False]]},
+            {"kind": "goal", "id": "deployed", "when": [["entity.b.deployed", "eq", True]]},
+            {"kind": "goal", "id": "ready_after_revoke",
+             "when": [["entity.b.ready", "eq", True], ["entity.a.approved", "eq", False]]},
+        ]
+
+    def test_the_first_step_sees_what_rules_derive_from_the_start(self) -> None:
+        w = build(self._ready_world())
+        r = reachable(w, "deployed", max_depth=1)
+        self.assertEqual(r["answer"], "yes")
+        self.assertEqual([s["action"] for s in r["plan"]["steps"]], ["deploy"])
+        self.assertEqual(r["basis"], "observed")
+        sim = simulate_summary(w, horizon=1, goals=["deployed"])
+        self.assertGreater(sim["goals"][0]["branches"]["true"], 0)
+
+    def test_a_fact_rules_used_at_the_start_counts_after_it_is_overwritten(self) -> None:
+        r = reachable(build(self._ready_world("assumed")), "ready_after_revoke", max_depth=1)
+        self.assertEqual(r["answer"], "yes")
+        self.assertEqual([s["action"] for s in r["plan"]["steps"]], ["revoke"])
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+        self.assertEqual(r["dependsOn"][0]["ref"], "entity.a.approved")
 
     def test_budget_cut_is_undetermined(self) -> None:
         r = reachable(build(migration_world()), "migrated", max_states=1)
