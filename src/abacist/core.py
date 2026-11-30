@@ -1065,6 +1065,10 @@ def _diff_states(base: WorldState, alt: WorldState) -> list[dict[str, Any]]:
                 diffs.append({"ref": f"rel.{rid}.active", "baseline": br.active, "counterfactual": ar.active})
             if round(br.weight, 4) != round(ar.weight, 4):
                 diffs.append({"ref": f"rel.{rid}.weight", "baseline": br.weight, "counterfactual": ar.weight})
+            for ak in sorted(set(br.attrs) | set(ar.attrs)):
+                if br.attrs.get(ak) != ar.attrs.get(ak):
+                    diffs.append({"ref": f"rel.{rid}.{ak}", "baseline": br.attrs.get(ak),
+                                  "counterfactual": ar.attrs.get(ak)})
     return diffs
 
 

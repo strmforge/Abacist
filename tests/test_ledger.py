@@ -331,6 +331,42 @@ class TestQuestions(unittest.TestCase):
         self.assertIn("may only assign", msg)
         self.assertIn("settle must be true or false", msg)
 
+    def test_an_accumulating_settle_rule_is_refused_in_every_effect_form(self) -> None:
+        # Effects may be written as [ref, op, value] or as objects; the refusal must not depend on it.
+        bad = {"kind": "rule", "id": "tally", "relation_type": "feeds", "settle": True,
+               "effects": [{"ref": "var.count", "op": "add", "value": 1}]}
+        store = Store(tempfile.mkdtemp())
+        h = store.append(store.create("t"), self._ready_world())
+        with self.assertRaises(WorldError) as ctx:
+            store.append(h, [bad])
+        self.assertIn("may only assign", " ".join(ctx.exception.errors))
+        with self.assertRaises(WorldError):           # a hand-edited ledger fails when built, not later
+            build(self._ready_world() + [bad])
+
+    def _overwrite_world(self):
+        """A settling rule that disagrees with recorded values of a relation and of an entity."""
+        return self._ready_world() + [
+            claim("c-ready", "entity.b.ready", False, "observed", "status page says not ready"),
+            claim("c-link", "rel.ab.checked", False, "observed", "link audit: not checked"),
+            {"kind": "rule", "id": "check_link", "relation_type": "feeds", "settle": True,
+             "source_when": [["entity.{src}.approved", "eq", True]], "effects": [["rel.{rel}.checked", "set", True]]},
+        ]
+
+    def test_start_overwrites_are_reported_by_every_answer(self) -> None:
+        built = build(self._overwrite_world())
+        expected = {("entity.b.ready", False, True), ("rel.ab.checked", False, True)}
+
+        def refs(rows):
+            return {(r["ref"], r["recorded"], r["derived"]) for r in rows}
+        self.assertEqual(refs(reachable(built, "deployed", max_depth=1)["startOverwrites"]), expected)
+        self.assertEqual(refs(check_now(built)["startOverwrites"]), expected)
+        self.assertEqual(refs(simulate_summary(built, horizon=1)["startOverwrites"]), expected)
+        self.assertEqual(refs(simulate_summary(built, horizon=1, concurrent=True)["startOverwrites"]), expected)
+        self.assertEqual(refs(without_actor(built, "deployed", "ops", max_depth=1)["startOverwrites"]), expected)
+        wi = what_if(self._overwrite_world(), [{"ref": "entity.a.approved", "value": False}], ["deployed"], max_depth=1)
+        self.assertEqual(refs(wi["startOverwrites"]["before"]), expected)
+        self.assertEqual(wi["startOverwrites"]["after"], [])      # approval withdrawn: the rules no longer fire
+
     def test_a_settling_rule_that_contradicts_the_record_is_reported(self) -> None:
         w = self._ready_world() + [
             claim("c-ready", "entity.b.ready", False, "observed", "status page says not ready"),

@@ -162,6 +162,14 @@ def _effs(raw: Any, where: str, errors: list[str]) -> list[StateEffect]:
     return [e for e in out if e is not None]
 
 
+def _settle_errors(effects: list[StateEffect], where: str) -> list[str]:
+    """A rule with settle: true may only assign; checked on parsed effects, whatever their form."""
+    bad = sorted({e.op for e in effects} - SETTLING_EFFECT_OPS)
+    if not bad:
+        return []
+    return [f"{where}: a rule with settle: true may only assign (set, set_ref, max_ref); it has {', '.join(bad)}"]
+
+
 def validate_entries(existing: list[dict[str, Any]], new: list[dict[str, Any]]) -> list[str]:
     """Problems that would make the ledger inconsistent if `new` were appended."""
     errors: list[str] = []
@@ -237,16 +245,13 @@ def validate_entries(existing: list[dict[str, Any]], new: list[dict[str, Any]]) 
         elif kind == "rule":
             if not isinstance(e.get("relation_type"), str):
                 errors.append(f"{where}: rule needs a string 'relation_type'")
-            _effs(e.get("effects"), f"{where}.effects", errors)
+            effs = _effs(e.get("effects"), f"{where}.effects", errors)
             for k in ("source_when", "target_when", "relation_when"):
                 _preds(e.get(k), f"{where}.{k}", errors)
             if "settle" in e and not isinstance(e["settle"], bool):
                 errors.append(f"{where}: settle must be true or false")
-            elif e.get("settle") and isinstance(e.get("effects"), list):
-                ops = {f[1] for f in e["effects"] if isinstance(f, (list, tuple)) and len(f) == 3}
-                if ops - SETTLING_EFFECT_OPS:
-                    errors.append(f"{where}: a rule with settle: true may only assign (set, set_ref, max_ref); "
-                                  f"it has {', '.join(sorted(ops - SETTLING_EFFECT_OPS))}")
+            elif e.get("settle"):
+                errors.extend(_settle_errors(effs, where))
         elif kind == "retract":
             if e.get("target") not in ids or e.get("target") == eid:
                 errors.append(f"{where}: retract 'target' must be an earlier entry id")
@@ -364,13 +369,18 @@ def build(entries: list[dict[str, Any]], *, overrides: list[dict[str, Any]] | No
                                         float(e.get("cost", 1.0)), bool(e.get("repeatable", False)),
                                         distinct=tuple(tuple(g) for g in e.get("distinct", []))))
         elif k == "rule":
+            effs = _effs(e.get("effects"), where, errors)
+            settle = e.get("settle", False)
+            if not isinstance(settle, bool):
+                errors.append(f"{where}: settle must be true or false")
+            elif settle:
+                errors.extend(_settle_errors(effs, where))
             rules.append(PropagationRule(e["id"], e.get("label", e["id"]), e["relation_type"],
                                          bool(e.get("require_active", True)),
                                          _preds(e.get("source_when"), where, errors),
                                          _preds(e.get("target_when"), where, errors),
                                          _preds(e.get("relation_when"), where, errors),
-                                         _effs(e.get("effects"), where, errors),
-                                         settle=bool(e.get("settle", False))))
+                                         effs, settle=settle is True))
         elif k == "constraint":
             constraints.append(Constraint(e["id"], e.get("label", e["id"]), _preds(e.get("when"), where, errors),
                                           e.get("severity", "hard"), e.get("label", ""), e.get("scope", "final")))

@@ -486,6 +486,7 @@ def without_actor(built: Built, goal: str | dict[str, Any] | Goal, actor: str, *
         "withActor": {k: with_all.get(k) for k in ("answer", "basis", "plan")},
         "withoutActor": {k: without.get(k) for k in ("answer", "basis", "plan", "gaps")},
         "independentOfActor": without["answer"] == "yes",
+        **({"startOverwrites": with_all["startOverwrites"]} if with_all.get("startOverwrites") else {}),
     }
 
 
@@ -573,7 +574,11 @@ def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
         ra = next(r for r in ca["constraints"] if r["constraint"] == rb["constraint"])
         if rb["status"] != ra["status"]:
             flips.append({"constraint": rb["constraint"], "before": rb["status"], "after": ra["status"]})
-    return {"changes": changes, "goals": rows, "constraintChanges": flips}
+    out = {"changes": changes, "goals": rows, "constraintChanges": flips}
+    if cb.get("startOverwrites") or ca.get("startOverwrites"):
+        # Settling rules may also replace a hypothetical value: shown for both worlds.
+        out["startOverwrites"] = {"before": cb.get("startOverwrites", []), "after": ca.get("startOverwrites", [])}
+    return out
 
 
 def simulate_summary(
@@ -618,4 +623,5 @@ def simulate_summary(
         "complete": sim.get("truncatedBranches", 0) == 0,
         "pathInvariantViolations": sum(1 for b in sim["branches"] if not b.get("pathInvariantsOk", True)),
         "goals": per_goal,
+        **({"startOverwrites": sim["initialOverwrites"]} if sim.get("initialOverwrites") else {}),
     }
