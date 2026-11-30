@@ -1,0 +1,1723 @@
+"""Abacist core: a small, deterministic state-transition engine.
+
+Data structures:
+    Entity, Relation, Clock, WorldState   -- the state
+    StatePredicate                        -- three-valued test: "true" / "false" / "unknown"
+    StateEffect, Action                   -- legal transitions with preconditions and effects
+    Constraint                            -- hard/soft condition; scope "final" (judged on the end
+                                             state) or "path" (must hold in every state)
+    Observation, Goal, PropagationRule
+
+Operators:
+    check, propagate, enumerate_actions, simulate, counterfactual, plan, explain
+
+Missing state is never guessed. A predicate over a missing field evaluates to "unknown", and
+results report which conclusions depend on it. Nothing in this package calls a language model.
+"""
+from __future__ import annotations
+
+import copy
+import functools
+import hashlib
+import itertools
+import json
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+
+def _canonical_json_default(obj: Any) -> Any:
+    """JSON fallback for values the json module cannot encode natively.
+
+    Sets and frozensets have no stable iteration order (it depends on insertion history
+    and on the per-process string hash seed), so `str(set)` is not a canonical form.
+    They are encoded as a tagged, sorted list of their canonically encoded elements.
+    Values that json encodes natively never reach this function, so signatures of
+    states without set-valued fields are byte-identical to the previous encoding.
+    """
+    if isinstance(obj, (set, frozenset)):
+        return {
+            "__set__": sorted(
+                json.dumps(x, sort_keys=True, ensure_ascii=False, default=_canonical_json_default)
+                for x in obj
+            )
+        }
+    return str(obj)
+
+
+# ---------------------------------------------------------------------------
+# 1. Frozen Core Predicates & Effects (addressing vars, entities, or relations)
+# ---------------------------------------------------------------------------
+
+def _resolve_ref(state: "WorldState", ref: str) -> tuple[bool, Any]:
+    """Resolve a universal dotted reference against WorldState.
+
+    Supported formats:
+      - `var.<name>` or `<name>`           -> state.vars[name]
+      - `entity.<id>.<attr>`               -> state.entities[id].attrs[attr]
+      - `rel.<id>.active`                  -> state.relations[id].active
+      - `rel.<id>.weight`                  -> state.relations[id].weight
+      - `rel.<id>.<attr>`                  -> state.relations[id].attrs[attr]
+      - `clock.tick`                       -> state.clock.tick
+      - `clock.<cycle_name>`               -> state.clock.phase(cycle_name)
+    """
+    if ref.startswith("entity."):
+        parts = ref.split(".", 2)
+        if len(parts) != 3:
+            return False, None
+        _, eid, attr = parts
+        ent = state.entities.get(eid)
+        if ent is None or attr not in ent.attrs:
+            return False, None
+        return True, ent.attrs[attr]
+
+    if ref.startswith("rel."):
+        parts = ref.split(".", 2)
+        if len(parts) != 3:
+            return False, None
+        _, rid, attr = parts
+        rel = state.relations.get(rid)
+        if rel is None:
+            return False, None
+        if attr == "active":
+            return True, rel.active
+        if attr == "weight":
+            return True, rel.weight
+        if attr in rel.attrs:
+            return True, rel.attrs[attr]
+        return False, None
+
+    if ref.startswith("clock."):
+        sub = ref.split(".", 1)[1]
+        if sub == "tick":
+            return True, state.clock.tick
+        if sub in state.clock.cycles:
+            return True, state.clock.phase(sub)
+        return False, None
+
+    key = ref[4:] if ref.startswith("var.") else ref
+    if key not in state.vars:
+        return False, None
+    return True, state.vars[key]
+
+
+def _write_ref(state: "WorldState", ref: str, op: str, value: Any) -> None:
+    """Apply `set`, `add`, `add_ref`, `set_ref`, or `max_ref` effect to a universal dotted reference."""
+    def _calc(cur: Any) -> Any:
+        if op == "set":
+            return copy.deepcopy(value)
+        if op == "add":
+            base = 0.0 if cur is None else float(cur)
+            return round(base + float(value), 4)
+        if op == "set_ref":
+            ok, other = _resolve_ref(state, str(value))
+            if not ok:
+                raise KeyError(f"Unknown source ref for set_ref: {value!r}")
+            return copy.deepcopy(other)
+        if op == "add_ref":
+            ok, other = _resolve_ref(state, str(value))
+            if not ok:
+                raise KeyError(f"Unknown source ref for add_ref: {value!r}")
+            base = 0.0 if cur is None else float(cur)
+            return round(base + float(other), 4)
+        if op == "max_ref":
+            ok, other = _resolve_ref(state, str(value))
+            if not ok:
+                raise KeyError(f"Unknown source ref for max_ref: {value!r}")
+            base = float(other) if cur is None else float(cur)
+            return round(max(base, float(other)), 4)
+        raise ValueError(f"Unsupported op: {op!r}")
+
+    if ref.startswith("entity."):
+        _, eid, attr = ref.split(".", 2)
+        if eid not in state.entities:
+            raise KeyError(f"Unknown entity id: {eid!r}")
+        cur = state.entities[eid].attrs.get(attr)
+        state.entities[eid].attrs[attr] = _calc(cur)
+        return
+
+    if ref.startswith("rel."):
+        _, rid, attr = ref.split(".", 2)
+        if rid not in state.relations:
+            raise KeyError(f"Unknown relation id: {rid!r}")
+        rel = state.relations[rid]
+        if attr == "active":
+            rel.active = bool(_calc(rel.active))
+        elif attr == "weight":
+            rel.weight = float(_calc(rel.weight))
+        else:
+            rel.attrs[attr] = _calc(rel.attrs.get(attr))
+        return
+
+    key = ref[4:] if ref.startswith("var.") else ref
+    state.vars[key] = _calc(state.vars.get(key))
+
+
+@dataclass(frozen=True)
+class StatePredicate:
+    """Universal predicate over WorldState references (supports literal & ref-to-ref comparisons)."""
+    ref: str
+    op: str = "eq"          # eq | neq | gt | gte | lt | lte | exists | missing | in | eq_ref | neq_ref | gt_ref | gte_ref | lt_ref | lte_ref
+    value: Any = True
+
+    def evaluate(self, state: "WorldState") -> str:
+        """Return 'true', 'false', or 'unknown' (when required ref is absent)."""
+        present, cur = _resolve_ref(state, self.ref)
+        if self.op == "exists":
+            return "true" if (present and cur is not None) else "false"
+        if self.op == "missing":
+            return "true" if ((not present) or cur is None) else "false"
+        if not present or cur is None:
+            return "unknown"
+        if self.op.endswith("_ref"):
+            ok2, rhs = _resolve_ref(state, str(self.value))
+            if not ok2 or rhs is None:
+                return "unknown"
+            base_op = self.op[:-4]
+        else:
+            rhs = self.value
+            base_op = self.op
+        if base_op == "eq":
+            return "true" if cur == rhs else "false"
+        if base_op == "neq":
+            return "true" if cur != rhs else "false"
+        if base_op == "gt":
+            return "true" if cur > rhs else "false"
+        if base_op == "gte":
+            return "true" if cur >= rhs else "false"
+        if base_op == "lt":
+            return "true" if cur < rhs else "false"
+        if base_op == "lte":
+            return "true" if cur <= rhs else "false"
+        if base_op == "in":
+            return "true" if cur in rhs else "false"
+        raise ValueError(f"Unsupported predicate op: {self.op!r}")
+
+    def holds(self, state: "WorldState") -> bool:
+        return self.evaluate(state) == "true"
+
+    def describe(self) -> str:
+        if self.op == "exists":
+            return f"exists({self.ref})"
+        if self.op == "missing":
+            return f"missing({self.ref})"
+        return f"{self.ref} {self.op} {self.value!r}"
+
+
+@dataclass(frozen=True)
+class StateEffect:
+    """Universal mutation over WorldState references."""
+    ref: str
+    op: str = "set"         # set | add
+    value: Any = True
+
+    def apply(self, state: "WorldState") -> None:
+        _write_ref(state, self.ref, self.op, self.value)
+
+    def describe(self) -> str:
+        if self.op == "add":
+            sign = "+" if float(self.value) >= 0 else ""
+            return f"{self.ref} {sign}{self.value}"
+        return f"{self.ref} = {self.value!r}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Eight Frozen Domain-Agnostic Data Structures
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Entity:
+    id: str
+    kind: str
+    label: str = ""
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Relation:
+    id: str
+    source: str
+    target: str
+    kind: str
+    weight: float = 1.0
+    active: bool = True
+    attrs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class Clock:
+    tick: int = 0
+    cycles: dict[str, int] = field(default_factory=dict)
+
+    def phase(self, cycle_name: str) -> int:
+        period = self.cycles[cycle_name]
+        if period <= 0:
+            raise ValueError(f"Cycle period must be positive: {cycle_name}={period}")
+        return self.tick % period
+
+    def advance(self, steps: int = 1) -> None:
+        self.tick += steps
+
+
+@dataclass
+class WorldState:
+    entities: dict[str, Entity] = field(default_factory=dict)
+    relations: dict[str, Relation] = field(default_factory=dict)
+    vars: dict[str, Any] = field(default_factory=dict)
+    clock: Clock = field(default_factory=Clock)
+
+    def clone(self) -> "WorldState":
+        return copy.deepcopy(self)
+
+    def canonical_signature(self) -> str:
+        """Order-invariant canonical hash key for deduplication in Reachable search."""
+        snapshot = {
+            "tick": self.clock.tick,
+            "cycles": self.clock.cycles,
+            "vars": self.vars,
+            "entities": {
+                eid: {"kind": e.kind, "attrs": e.attrs}
+                for eid, e in sorted(self.entities.items())
+            },
+            "relations": {
+                rid: {
+                    "source": r.source,
+                    "target": r.target,
+                    "kind": r.kind,
+                    "weight": round(float(r.weight), 4),
+                    "active": r.active,
+                    "attrs": r.attrs,
+                }
+                for rid, r in sorted(self.relations.items())
+            },
+        }
+        return json.dumps(snapshot, sort_keys=True, ensure_ascii=False, default=_canonical_json_default)
+
+
+@dataclass
+class Action:
+    id: str
+    label: str
+    actor: str = "system"
+    preconditions: list[StatePredicate] = field(default_factory=list)
+    effects: list[StateEffect] = field(default_factory=list)
+    cost: float = 1.0
+    repeatable: bool = False
+    tags: tuple[str, ...] = ()
+
+
+@dataclass
+class Constraint:
+    id: str
+    label: str
+    conditions: list[StatePredicate] = field(default_factory=list)
+    severity: str = "hard"  # hard | soft
+    message: str = ""
+    # final: judged on the end/goal state (the original behaviour, kept as default because
+    #        constraints such as "resources >= 10" are legitimately false before the goal).
+    # path : invariant; must hold in every state a path passes through ("the service stays
+    #        reachable", "one person cannot be in two places"). `plan` abandons a path at
+    #        the first state that violates a hard path invariant; `simulate` reports it.
+    scope: str = "final"  # final | path
+
+
+def _path_invariant_status(chk: dict[str, Any], constraints: list[Constraint]) -> tuple[list[str], list[str]]:
+    """Return (violated hard path-invariant ids, unknown predicates of hard path invariants)."""
+    path_ids = {c.id for c in constraints if c.scope == "path" and c.severity == "hard"}
+    if not path_ids:
+        return [], []
+    violated = [v["constraintId"] for v in chk["violated"] if v["constraintId"] in path_ids]
+    unknown: list[str] = []
+    for u in chk["unknown"]:
+        if u["constraintId"] in path_ids:
+            for p_desc in u["unknownPredicates"]:
+                if p_desc not in unknown:
+                    unknown.append(p_desc)
+    return violated, unknown
+
+
+@dataclass
+class Observation:
+    observer_id: str
+    label: str = ""
+    visible_refs: list[str] = field(default_factory=list)
+    hidden_refs: list[str] = field(default_factory=list)
+
+    def snapshot(self, state: WorldState) -> dict[str, Any]:
+        visible: dict[str, Any] = {}
+        for ref in sorted(self.visible_refs):
+            ok, val = _resolve_ref(state, ref)
+            visible[ref] = val if ok else "<MISSING>"
+        hidden: dict[str, Any] = {}
+        for ref in sorted(self.hidden_refs):
+            ok, val = _resolve_ref(state, ref)
+            hidden[ref] = val if ok else "<MISSING>"
+        return {
+            "observerId": self.observer_id,
+            "label": self.label or self.observer_id,
+            "visible": visible,
+            "hiddenCount": len(hidden),
+            "hiddenRefs": list(hidden.keys()),
+            "hiddenActual": hidden,
+        }
+
+
+@dataclass
+class Goal:
+    id: str
+    label: str
+    conditions: list[StatePredicate] = field(default_factory=list)
+
+    def is_satisfied(self, state: WorldState) -> bool:
+        return all(c.holds(state) for c in self.conditions)
+
+
+@dataclass
+class PropagationRule:
+    """Declarative rule that propagates state across active Relations.
+
+    Placeholders `{src}`, `{dst}`, `{rel}` are substituted with the matched Relation's
+    `source`, `target`, and `id` respectively!
+    """
+    id: str
+    label: str
+    relation_kind: str
+    require_active: bool = True
+    source_conditions: list[StatePredicate] = field(default_factory=list)
+    target_conditions: list[StatePredicate] = field(default_factory=list)
+    relation_conditions: list[StatePredicate] = field(default_factory=list)
+    effects: list[StateEffect] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# 3. Seven Unified Domain-Agnostic Core Operators
+# ---------------------------------------------------------------------------
+
+def _bind_ref(template: str, src: str, dst: str, rid: str) -> str:
+    return template.replace("{src}", src).replace("{dst}", dst).replace("{rel}", rid)
+
+
+def _bind_predicate(pred: StatePredicate, src: str, dst: str, rid: str) -> StatePredicate:
+    return StatePredicate(_bind_ref(pred.ref, src, dst, rid), pred.op, pred.value)
+
+
+def _bind_effect(eff: StateEffect, src: str, dst: str, rid: str) -> StateEffect:
+    return StateEffect(_bind_ref(eff.ref, src, dst, rid), eff.op, eff.value)
+
+
+def check(state: WorldState, constraints: list[Constraint]) -> dict[str, Any]:
+    """Operator 1: Check all hard/soft constraints, explicitly distinguishing violated vs unknown."""
+    satisfied: list[dict[str, Any]] = []
+    violated: list[dict[str, Any]] = []
+    unknown: list[dict[str, Any]] = []
+
+    for c in sorted(constraints, key=lambda x: x.id):
+        evals = [(p, p.evaluate(state)) for p in c.conditions]
+        failed_preds = [p.describe() for p, status in evals if status == "false"]
+        unknown_preds = [p.describe() for p, status in evals if status == "unknown"]
+        rec = {
+            "constraintId": c.id,
+            "label": c.label,
+            "severity": c.severity,
+            "message": c.message,
+            "failedPredicates": failed_preds,
+            "unknownPredicates": unknown_preds,
+        }
+        if failed_preds:
+            violated.append(rec)
+        elif unknown_preds:
+            unknown.append(rec)
+        else:
+            satisfied.append(rec)
+
+    for c in constraints:
+        if c.scope not in ("final", "path"):
+            raise ValueError(f"Unsupported constraint scope: {c.scope!r} (constraint {c.id!r})")
+    hard_ok = all(v["severity"] != "hard" for v in violated)
+    unknown_hard = [u for u in unknown if u["severity"] == "hard"]
+    unknown_hard_ids = [u["constraintId"] for u in unknown_hard]
+    unknown_hard_preds: list[str] = []
+    for u in unknown_hard:
+        for p_desc in u["unknownPredicates"]:
+            if p_desc not in unknown_hard_preds:
+                unknown_hard_preds.append(p_desc)
+    hard_proven_ok = hard_ok and (len(unknown_hard) == 0)
+    if not hard_ok:
+        hard_status = "violated"
+    elif unknown_hard:
+        hard_status = "unknown_pending_facts"
+    else:
+        hard_status = "proven_satisfied"
+    return {
+        "hardConstraintsOk": hard_ok,
+        "hardConstraintsProvenOk": hard_proven_ok,
+        "hardConstraintStatus": hard_status,
+        "unknownHardConstraints": unknown_hard_ids,
+        "unknownHardPredicates": unknown_hard_preds,
+        "satisfiedCount": len(satisfied),
+        "violatedCount": len(violated),
+        "unknownCount": len(unknown),
+        "satisfied": satisfied,
+        "violated": violated,
+        "unknown": unknown,
+    }
+
+
+def propagate(
+    state: WorldState,
+    prop_rules: list[PropagationRule],
+    *,
+    max_hops: int = 4,
+) -> dict[str, Any]:
+    """Operator 2: Multi-hop deterministic relation propagation (tracks 1st-order vs 2nd-order+).
+
+    Fixed-point iteration across sorted relations & rules ensures order-invariance and
+    clearly tags `hop=1` (direct 1st-order effect) vs `hop>=2` (emergent 2nd-order+ cascade).
+    """
+    cur = state.clone()
+    events: list[dict[str, Any]] = []
+    write_conflicts: list[dict[str, Any]] = []
+    fired_pairs: set[tuple[str, str]] = set()
+
+    sorted_rules = sorted(prop_rules, key=lambda r: r.id)
+    sorted_rels = sorted(cur.relations.values(), key=lambda r: r.id)
+
+    for hop in range(1, max_hops + 1):
+        hop_effects: list[tuple[PropagationRule, Relation, list[StateEffect]]] = []
+        for rel in sorted_rels:
+            for rule in sorted_rules:
+                if rel.kind != rule.relation_kind:
+                    continue
+                if rule.require_active and not rel.active:
+                    continue
+                if (rule.id, rel.id) in fired_pairs:
+                    continue
+
+                preds = (
+                    [_bind_predicate(p, rel.source, rel.target, rel.id) for p in rule.source_conditions]
+                    + [_bind_predicate(p, rel.source, rel.target, rel.id) for p in rule.target_conditions]
+                    + [_bind_predicate(p, rel.source, rel.target, rel.id) for p in rule.relation_conditions]
+                )
+                if all(p.holds(cur) for p in preds):
+                    bound_effs = [_bind_effect(e, rel.source, rel.target, rel.id) for e in rule.effects]
+                    hop_effects.append((rule, rel, bound_effs))
+
+        if not hop_effects:
+            break
+
+        # Detect same-hop write conflicts. Effects of one hop are applied in sorted
+        # (rule id, relation id) order, so when two firings write different values to the
+        # same reference the survivor depends only on identifier ordering. That ordering is
+        # kept for backward compatibility, but the conflict is reported instead of silently
+        # resolved. Pure `add` writes commute and identical writes agree, so neither is a conflict.
+        # Writes are grouped per firing (rule, relation): the effects of one firing are an
+        # ordered sequence chosen by the rule's author (e.g. "reset to 0, then add 1") and are
+        # never a conflict on their own. A conflict needs at least two firings whose write
+        # sequences to the same reference differ and are not all commuting `add`s.
+        writes_by_ref: dict[str, dict[tuple[str, str], list[tuple[str, Any]]]] = {}
+        for rule, rel, bound_effs in hop_effects:
+            for eff in bound_effs:
+                ref_key = eff.ref[4:] if eff.ref.startswith("var.") else eff.ref
+                writes_by_ref.setdefault(ref_key, {}).setdefault((rule.id, rel.id), []).append((eff.op, eff.value))
+        for ref_key in sorted(writes_by_ref):
+            firings = writes_by_ref[ref_key]
+            if len(firings) < 2:
+                continue
+            if all(op == "add" for seq in firings.values() for op, _ in seq):
+                continue
+            distinct_sequences = {
+                json.dumps([[op, val] for op, val in seq], sort_keys=True, ensure_ascii=False,
+                           default=_canonical_json_default)
+                for seq in firings.values()
+            }
+            if len(distinct_sequences) < 2:
+                continue
+            write_conflicts.append({
+                "hop": hop,
+                "ref": ref_key,
+                "writers": [
+                    {"ruleId": rid, "relationId": relid, "op": op, "value": val}
+                    for (rid, relid), seq in firings.items()
+                    for op, val in seq
+                ],
+                "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
+            })
+
+        # Apply synchronously per hop so hop number strictly equals causal depth!
+        any_state_change = False
+        for rule, rel, bound_effs in hop_effects:
+            before_sig = cur.canonical_signature()
+            for eff in bound_effs:
+                eff.apply(cur)
+            after_sig = cur.canonical_signature()
+            fired_pairs.add((rule.id, rel.id))
+            changed = (after_sig != before_sig)
+            any_state_change = any_state_change or changed
+            events.append({
+                "hop": hop,
+                "orderClass": "first_order" if hop == 1 else "second_order_plus",
+                "ruleId": rule.id,
+                "ruleLabel": rule.label,
+                "relationId": rel.id,
+                "source": rel.source,
+                "target": rel.target,
+                "relationKind": rel.kind,
+                "effects": [e.describe() for e in bound_effs],
+                "stateChanged": changed,
+            })
+
+        if not any_state_change:
+            break
+
+    first_order = [e for e in events if e["hop"] == 1]
+    second_order_plus = [e for e in events if e["hop"] >= 2]
+    return {
+        "finalState": cur,
+        "hopCount": max((e["hop"] for e in events), default=0),
+        "events": events,
+        "firstOrderEffects": first_order,
+        "secondOrderEffects": second_order_plus,
+        "discoveredSecondOrder": len(second_order_plus) > 0,
+        "writeConflicts": write_conflicts,
+    }
+
+
+def enumerate_actions(
+    state: WorldState,
+    actions: list[Action],
+    constraints: list[Constraint] | None = None,
+    *,
+    used_non_repeatable: set[str] | None = None,
+    enforce_hard_constraints: bool = False,
+) -> dict[str, Any]:
+    """Operator 3: Order-invariant enumeration of all legal vs blocked actions."""
+    used = used_non_repeatable or set()
+    legal: list[dict[str, Any]] = []
+    blocked: list[dict[str, Any]] = []
+
+    for act in sorted(actions, key=lambda a: a.id):
+        if (not act.repeatable) and (act.id in used):
+            blocked.append({
+                "actionId": act.id,
+                "label": act.label,
+                "reason": "already_used_non_repeatable",
+                "failedPreconditions": [],
+                "unknownPreconditions": [],
+            })
+            continue
+
+        evals = [(p, p.evaluate(state)) for p in act.preconditions]
+        failed = [p.describe() for p, s in evals if s == "false"]
+        unknown = [p.describe() for p, s in evals if s == "unknown"]
+        if failed or unknown:
+            blocked.append({
+                "actionId": act.id,
+                "label": act.label,
+                "reason": "precondition_unmet" if failed else "precondition_unknown_missing_state",
+                "failedPreconditions": failed,
+                "unknownPreconditions": unknown,
+            })
+            continue
+
+        if enforce_hard_constraints and constraints:
+            preview = state.clone()
+            for eff in act.effects:
+                eff.apply(preview)
+            chk = check(preview, constraints)
+            if not chk["hardConstraintsOk"]:
+                blocked.append({
+                    "actionId": act.id,
+                    "label": act.label,
+                    "reason": "violates_hard_constraint",
+                    "violatedConstraints": [v["constraintId"] for v in chk["violated"] if v["severity"] == "hard"],
+                })
+                continue
+
+        legal.append({
+            "actionId": act.id,
+            "label": act.label,
+            "actor": act.actor,
+            "cost": act.cost,
+            "effects": [e.describe() for e in act.effects],
+            "tags": list(act.tags),
+        })
+
+    return {
+        "legalCount": len(legal),
+        "blockedCount": len(blocked),
+        "legalActions": legal,
+        "blockedActions": blocked,
+    }
+
+
+def _apply_step(
+    state: WorldState,
+    action: Action | None,
+    prop_rules: list[PropagationRule],
+    constraints: list[Constraint],
+    *,
+    max_hops: int = 4,
+) -> dict[str, Any]:
+    nxt = state.clone()
+    nxt.clock.advance(1)
+    if action is not None:
+        for eff in action.effects:
+            eff.apply(nxt)
+    prop = propagate(nxt, prop_rules, max_hops=max_hops)
+    final_st = prop["finalState"]
+    chk = check(final_st, constraints)
+    return {
+        "state": final_st,
+        "actionId": action.id if action else None,
+        "actionLabel": action.label if action else "natural_evolution",
+        "propagation": prop,
+        "constraintCheck": chk,
+    }
+
+
+def simulate(
+    initial_state: WorldState,
+    actions: list[Action],
+    prop_rules: list[PropagationRule],
+    constraints: list[Constraint],
+    *,
+    horizon: int = 2,
+    max_branches: int = 64,
+    include_idle_branch: bool = False,
+    max_hops: int = 4,
+    memoize_states: bool = False,
+    truncation_policy: str = "lexicographic",
+) -> dict[str, Any]:
+    """Operator 4: Bounded multi-branch forward evolution (Reachable tree, order-invariant).
+
+    Truncation (`max_branches` reached at a depth):
+      - `truncation_policy="lexicographic"` (default, unchanged): children are offered parent by
+        parent in sorted action order, so branches whose actions sort late are the ones dropped.
+      - `truncation_policy="round_robin"`: children are offered in rounds (first child of every
+        parent, then the second child of every parent, ...), so the budget is spread across
+        parents instead of being used up by the first few.
+      In both cases `truncatedByAction` / `truncatedByFirstAction` count what was dropped, keyed
+        by the action taken at the dropped step and by the first action of the dropped path
+        (`"<idle>"` for an idle step).
+
+    Also audits **uncomputable boundaries**:
+      - Missing/unknown predicates that prevented evaluating actions or constraints;
+      - Branch budget truncation (if search space exceeded `max_branches`);
+      - Whether any action pool is empty (only natural propagation possible).
+      - `memoize_states`: default `False` (preserves every distinct `actionPath`, required by
+        cross-hypothesis `optimize_policy`). When explicitly set `True`, deduplicates each depth
+        frontier by `(canonical_signature, used_non_repeatable)` keeping the lowest-cost witness
+        path (tie-broken lexicographically), setting `pathEnumerationComplete=False` and counting
+        `memoHits`. Path-invariant status is part of that key, so a cheap branch that broke a
+        `scope="path"` constraint never replaces a dearer branch that kept it.
+      - The initial state is depth 0 of every branch: if it already violates a hard path
+        invariant, every branch reports `firstInvariantViolationDepth=0`; path-invariant
+        predicates it cannot evaluate start each branch's `pathInvariantUnknownPredicates`.
+    """
+    if truncation_policy not in ("lexicographic", "round_robin"):
+        raise ValueError(f"Unsupported truncation_policy: {truncation_policy!r}")
+    action_by_id = {a.id: a for a in actions}
+    # Step 0 baseline check + propagation preview (without mutating tick)
+    initial_chk = check(initial_state, constraints)
+    init_inv_violated, init_inv_unknown = _path_invariant_status(initial_chk, constraints)
+    truncated_by_action: dict[str, int] = {}
+    truncated_by_first_action: dict[str, int] = {}
+
+    frontier: list[dict[str, Any]] = [{
+        "branchId": "b0",
+        "state": initial_state.clone(),
+        "used": set(),
+        "steps": [],
+        "totalCostRaw": 0.0,
+        "totalCost": 0.0,
+        "pathFirstInvariantViolationDepth": 0 if init_inv_violated else None,
+        "pathInvariantUnknownPredicates": tuple(sorted(init_inv_unknown)),
+    }]
+    truncated_branches = 0
+    write_conflict_count = 0
+    memo_hits = 0
+    uncomputable_signals: list[str] = []
+    unknown_precondition_actions: list[dict[str, Any]] = []
+
+    if init_inv_violated:
+        uncomputable_signals.append(
+            f"The initial state already violates path invariant(s) {init_inv_violated}; no branch can satisfy its path invariants"
+        )
+    if initial_chk["unknownCount"] > 0:
+        uncomputable_signals.append(
+            f"{initial_chk['unknownCount']} constraint(s) cannot be evaluated in the initial state because state fields are missing: "
+            + ", ".join(u["constraintId"] for u in initial_chk["unknown"])
+        )
+
+    def _step_key(step: dict[str, Any]) -> str:
+        return "<idle>" if step["actionId"] is None else str(step["actionId"])
+
+    for depth in range(1, horizon + 1):
+        next_frontier_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+        offers_by_parent: list[list[tuple[tuple[Any, ...], dict[str, Any]]]] = []
+
+        def _offer(sig: tuple[Any, ...], cand_node: dict[str, Any]) -> None:
+            nonlocal memo_hits, truncated_branches
+            existing = next_frontier_map.get(sig)
+            if existing is not None:
+                if memoize_states:
+                    memo_hits += 1
+                    cand_key = (
+                        cand_node["totalCostRaw"],
+                        tuple((0, "") if s["actionId"] is None else (1, str(s["actionId"])) for s in cand_node["steps"]),
+                    )
+                    exist_key = (
+                        existing["totalCostRaw"],
+                        tuple((0, "") if s["actionId"] is None else (1, str(s["actionId"])) for s in existing["steps"]),
+                    )
+                    if cand_key < exist_key:
+                        next_frontier_map[sig] = cand_node
+                return
+            if len(next_frontier_map) >= max_branches:
+                truncated_branches += 1
+                last_key = _step_key(cand_node["steps"][-1])
+                first_key = _step_key(cand_node["steps"][0])
+                truncated_by_action[last_key] = truncated_by_action.get(last_key, 0) + 1
+                truncated_by_first_action[first_key] = truncated_by_first_action.get(first_key, 0) + 1
+                return
+            next_frontier_map[sig] = cand_node
+
+        for node in frontier:
+            node_offers: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+            offers_by_parent.append(node_offers)
+            enum_res = enumerate_actions(
+                node["state"],
+                actions,
+                constraints,
+                used_non_repeatable=node["used"],
+            )
+            for b in enum_res["blockedActions"]:
+                if b.get("reason") == "precondition_unknown_missing_state":
+                    msg = f"Step {depth}: action `{b['actionId']}` cannot be checked because state fields {b['unknownPreconditions']} are missing"
+                    if msg not in uncomputable_signals:
+                        uncomputable_signals.append(msg)
+                    rec_up = {
+                        "depth": depth,
+                        "actionId": b["actionId"],
+                        "unknownPreconditions": list(b["unknownPreconditions"]),
+                    }
+                    if rec_up not in unknown_precondition_actions:
+                        unknown_precondition_actions.append(rec_up)
+
+            choices: list[Action | None] = [action_by_id[la["actionId"]] for la in enum_res["legalActions"]]
+            if include_idle_branch or not choices:
+                choices.append(None)
+
+            for act in choices:
+                step_res = _apply_step(node["state"], act, prop_rules, constraints, max_hops=max_hops)
+                if step_res["constraintCheck"]["unknownCount"] > 0:
+                    for u in step_res["constraintCheck"]["unknown"]:
+                        msg = f"Step {depth}: constraint `{u['constraintId']}` cannot be evaluated because fields {u['unknownPredicates']} are missing"
+                        if msg not in uncomputable_signals:
+                            uncomputable_signals.append(msg)
+
+                step_conflicts = step_res["propagation"].get("writeConflicts", [])
+                if step_conflicts:
+                    write_conflict_count += len(step_conflicts)
+                    for wc in step_conflicts:
+                        msg = (
+                            f"Step {depth}: propagation rules wrote different values to `{wc['ref']}` in the same hop "
+                            f"({', '.join(w['ruleId'] for w in wc['writers'])}); the result depends only on rule id order"
+                        )
+                        if msg not in uncomputable_signals:
+                            uncomputable_signals.append(msg)
+                inv_violated, inv_unknown = _path_invariant_status(step_res["constraintCheck"], constraints)
+                first_violation = node["pathFirstInvariantViolationDepth"]
+                if first_violation is None and inv_violated:
+                    first_violation = depth
+                path_inv_unknown = tuple(sorted(set(node["pathInvariantUnknownPredicates"]) | set(inv_unknown)))
+
+                new_used = set(node["used"])
+                if act is not None and not act.repeatable:
+                    new_used.add(act.id)
+                step_record = {
+                    "tick": step_res["state"].clock.tick,
+                    "actionId": step_res["actionId"],
+                    "actionLabel": step_res["actionLabel"],
+                    "propagationEvents": step_res["propagation"]["events"],
+                    "firstOrderCount": len(step_res["propagation"]["firstOrderEffects"]),
+                    "secondOrderCount": len(step_res["propagation"]["secondOrderEffects"]),
+                    "hardConstraintsOk": step_res["constraintCheck"]["hardConstraintsOk"],
+                    "violatedConstraints": [v["constraintId"] for v in step_res["constraintCheck"]["violated"]],
+                }
+                if step_conflicts:
+                    step_record["writeConflicts"] = step_conflicts
+                if inv_violated:
+                    step_record["violatedPathInvariants"] = inv_violated
+                raw_cost = node["totalCostRaw"] + (act.cost if act else 0.0)
+                cand_node = {
+                    "state": step_res["state"],
+                    "used": new_used,
+                    "steps": node["steps"] + [step_record],
+                    "totalCostRaw": raw_cost,
+                    "totalCost": round(float(raw_cost), 4),
+                    "lastCheck": step_res["constraintCheck"],
+                    "pathFirstInvariantViolationDepth": first_violation,
+                    "pathInvariantUnknownPredicates": path_inv_unknown,
+                }
+                if memoize_states:
+                    sig: tuple[Any, ...] = (
+                        step_res["state"].canonical_signature(),
+                        frozenset(new_used),
+                        first_violation is None,
+                        path_inv_unknown,
+                    )
+                else:
+                    # Dedup by unambiguous structured tuple (canonical state + exact action-ID tuple)
+                    sig = (
+                        step_res["state"].canonical_signature(),
+                        tuple(s["actionId"] for s in cand_node["steps"]),
+                    )
+                if truncation_policy == "round_robin":
+                    node_offers.append((sig, cand_node))
+                else:
+                    _offer(sig, cand_node)
+
+        if truncation_policy == "round_robin":
+            longest = max((len(o) for o in offers_by_parent), default=0)
+            for rank in range(longest):
+                for node_offers in offers_by_parent:
+                    if rank < len(node_offers):
+                        _offer(*node_offers[rank])
+
+        frontier = list(next_frontier_map.values())
+
+    if truncated_branches > 0:
+        uncomputable_signals.append(
+            f"Branch search hit max_branches={max_branches}; {truncated_branches} candidate branch(es) were truncated and not expanded"
+        )
+
+    branches_out: list[dict[str, Any]] = []
+    for idx, node in enumerate(
+        sorted(
+            frontier,
+            key=lambda n: tuple((0, "") if s["actionId"] is None else (1, str(s["actionId"])) for s in n["steps"]),
+        ),
+        start=1,
+    ):
+        chk = node.get("lastCheck") or check(node["state"], constraints)
+        second_order_events = [
+            ev
+            for st in node["steps"]
+            for ev in st["propagationEvents"]
+            if ev["orderClass"] == "second_order_plus"
+        ]
+        branches_out.append({
+            "branchId": f"branch_{idx}",
+            "actionPath": [s["actionId"] for s in node["steps"]],
+            "actionLabels": [s["actionLabel"] for s in node["steps"]],
+            "totalCostRaw": node["totalCostRaw"],
+            "totalCost": node["totalCost"],
+            "hardConstraintsOk": chk["hardConstraintsOk"],
+            "hardConstraintsProvenOk": chk["hardConstraintsProvenOk"],
+            "hardConstraintStatus": chk["hardConstraintStatus"],
+            "violatedConstraints": [v["constraintId"] for v in chk["violated"]],
+            "unknownHardConstraints": chk["unknownHardConstraints"],
+            "unknownHardPredicates": chk["unknownHardPredicates"],
+            # The fields above judge the final state only. The path-invariant fields below
+            # cover every intermediate state for constraints declared with scope="path".
+            "pathInvariantsOk": node.get("pathFirstInvariantViolationDepth") is None,
+            "pathInvariantsProvenOk": (
+                node.get("pathFirstInvariantViolationDepth") is None
+                and not node.get("pathInvariantUnknownPredicates")
+            ),
+            "firstInvariantViolationDepth": node.get("pathFirstInvariantViolationDepth"),
+            "pathInvariantUnknownPredicates": list(node.get("pathInvariantUnknownPredicates", ())),
+            "discoveredSecondOrder": len(second_order_events) > 0,
+            "secondOrderEvents": second_order_events,
+            "steps": node["steps"],
+            "finalState": node["state"],
+        })
+
+    return {
+        "horizon": horizon,
+        "branchCount": len(branches_out),
+        "branches": branches_out,
+        "anySecondOrderDiscovered": any(b["discoveredSecondOrder"] for b in branches_out),
+        "truncatedBranches": truncated_branches,
+        "memoizeStates": bool(memoize_states),
+        "memoHits": memo_hits,
+        "propagationWriteConflictCount": write_conflict_count,
+        "truncationPolicy": truncation_policy,
+        "truncatedByAction": dict(sorted(truncated_by_action.items())),
+        "truncatedByFirstAction": dict(sorted(truncated_by_first_action.items())),
+        "pathEnumerationComplete": (not memoize_states) and (truncated_branches == 0),
+        "unknownPreconditionCount": len(unknown_precondition_actions),
+        "unknownPreconditionActions": unknown_precondition_actions,
+        "uncomputableBoundaries": uncomputable_signals,
+    }
+
+
+def _diff_states(base: WorldState, alt: WorldState) -> list[dict[str, Any]]:
+    diffs: list[dict[str, Any]] = []
+    for k in sorted(set(base.vars.keys()) | set(alt.vars.keys())):
+        if base.vars.get(k) != alt.vars.get(k):
+            diffs.append({"ref": f"var.{k}", "baseline": base.vars.get(k), "counterfactual": alt.vars.get(k)})
+    for eid in sorted(set(base.entities.keys()) | set(alt.entities.keys())):
+        ba = base.entities[eid].attrs if eid in base.entities else {}
+        aa = alt.entities[eid].attrs if eid in alt.entities else {}
+        for ak in sorted(set(ba.keys()) | set(aa.keys())):
+            if ba.get(ak) != aa.get(ak):
+                diffs.append({"ref": f"entity.{eid}.{ak}", "baseline": ba.get(ak), "counterfactual": aa.get(ak)})
+    for rid in sorted(set(base.relations.keys()) | set(alt.relations.keys())):
+        br = base.relations.get(rid)
+        ar = alt.relations.get(rid)
+        if br and ar:
+            if br.active != ar.active:
+                diffs.append({"ref": f"rel.{rid}.active", "baseline": br.active, "counterfactual": ar.active})
+            if round(br.weight, 4) != round(ar.weight, 4):
+                diffs.append({"ref": f"rel.{rid}.weight", "baseline": br.weight, "counterfactual": ar.weight})
+    return diffs
+
+
+def counterfactual(
+    initial_state: WorldState,
+    intervention: StateEffect,
+    actions: list[Action],
+    prop_rules: list[PropagationRule],
+    constraints: list[Constraint],
+    *,
+    goal: Goal | None = None,
+    horizon: int = 1,
+    include_idle_branch: bool = True,
+) -> dict[str, Any]:
+    """Operator 5: Single-point counterfactual comparing baseline vs intervened WorldState."""
+    base_sim = simulate(
+        initial_state,
+        actions,
+        prop_rules,
+        constraints,
+        horizon=horizon,
+        include_idle_branch=include_idle_branch,
+    )
+    alt_state = initial_state.clone()
+    intervention.apply(alt_state)
+    alt_sim = simulate(
+        alt_state,
+        actions,
+        prop_rules,
+        constraints,
+        horizon=horizon,
+        include_idle_branch=include_idle_branch,
+    )
+
+    # Compare the natural/first branch directly AND compare Reachable goal satisfaction sets
+    b0 = base_sim["branches"][0]
+    a0 = alt_sim["branches"][0]
+    state_diffs = _diff_states(b0["finalState"], a0["finalState"])
+
+    goal_delta = None
+    if goal is not None:
+        base_sat = [b["actionPath"] for b in base_sim["branches"] if goal.is_satisfied(b["finalState"])]
+        alt_sat = [b["actionPath"] for b in alt_sim["branches"] if goal.is_satisfied(b["finalState"])]
+        goal_delta = {
+            "goalId": goal.id,
+            "baselineReachableGoalPaths": base_sat,
+            "counterfactualReachableGoalPaths": alt_sat,
+            "flipsReachability": (len(base_sat) > 0) != (len(alt_sat) > 0),
+        }
+
+    return {
+        "intervention": intervention.describe(),
+        "baselineBranchCount": base_sim["branchCount"],
+        "counterfactualBranchCount": alt_sim["branchCount"],
+        "baselineHardOk": b0["hardConstraintsOk"],
+        "counterfactualHardOk": a0["hardConstraintsOk"],
+        "baselineViolations": b0["violatedConstraints"],
+        "counterfactualViolations": a0["violatedConstraints"],
+        "stateDiffs": state_diffs,
+        "changedOutcome": len(state_diffs) > 0 or (b0["violatedConstraints"] != a0["violatedConstraints"]),
+        "goalDelta": goal_delta,
+    }
+
+
+def _analyze_plan_failure_gaps(
+    init_state: WorldState,
+    goal: Goal,
+    actions: list[Action],
+    prop_rules: list[PropagationRule],
+    *,
+    max_depth: int,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Pure-math structural producer audit and quantitative leverage-gap diagnostics for `plan()`."""
+    required_refs: list[str] = []
+    unsatisfied_refs: list[str] = []
+    covered_refs: list[str] = []
+    missing_producer_refs: list[str] = []
+    leverage_gaps: list[dict[str, Any]] = []
+
+    prop_target_refs = {eff.ref for r in prop_rules for eff in r.effects}
+    prop_target_attrs = {eff.ref.split(".")[-1] for r in prop_rules for eff in r.effects}
+
+    for gc in goal.conditions:
+        if gc.ref not in required_refs:
+            required_refs.append(gc.ref)
+        if gc.holds(init_state):
+            continue
+        if gc.ref not in unsatisfied_refs:
+            unsatisfied_refs.append(gc.ref)
+
+        action_writers = [
+            (a, [eff for eff in a.effects if eff.ref == gc.ref])
+            for a in actions
+            if any(eff.ref == gc.ref for eff in a.effects)
+        ]
+        tail = gc.ref.split(".")[-1]
+        has_prop_writer = (gc.ref in prop_target_refs) or (tail in prop_target_attrs)
+
+        if not action_writers and not has_prop_writer:
+            if gc.ref not in missing_producer_refs:
+                missing_producer_refs.append(gc.ref)
+            continue
+
+        if gc.ref not in covered_refs:
+            covered_refs.append(gc.ref)
+
+        # Quantitative leverage audit for literal numeric predicates
+        if gc.op not in ("gt", "gte", "lt", "lte", "eq"):
+            continue
+        if isinstance(gc.value, bool) or not isinstance(gc.value, (int, float)):
+            continue
+        present, cur = _resolve_ref(init_state, gc.ref)
+        if (not present) or isinstance(cur, bool) or not isinstance(cur, (int, float)):
+            continue
+
+        cur_val = float(cur)
+        target_val = float(gc.value)
+        strict_ineq = gc.op in ("gt", "lt")
+        if gc.op in ("gte", "gt"):
+            direction = "increase"
+            required_delta = target_val - cur_val
+        elif gc.op in ("lte", "lt"):
+            direction = "decrease"
+            required_delta = cur_val - target_val
+        else:
+            if target_val > cur_val:
+                direction = "increase"
+                required_delta = target_val - cur_val
+            else:
+                direction = "decrease"
+                required_delta = cur_val - target_val
+
+        # Skip quantitative bound when propagation rules or dynamic/mixed writers can also mutate ref
+        all_eff_ops = {eff.op for _, effs in action_writers for eff in effs}
+        has_dynamic_writer = (
+            has_prop_writer
+            or not all_eff_ops.issubset({"add", "set"})
+            or (all_eff_ops == {"add", "set"})
+            or any(
+                isinstance(eff.value, bool) or not isinstance(eff.value, (int, float))
+                for _, effs in action_writers
+                for eff in effs
+            )
+        )
+        if has_dynamic_writer:
+            continue
+
+        def _meets(achieved: float) -> bool:
+            return (achieved > required_delta) if strict_ineq else (achieved >= required_delta)
+
+        req_delta_r = round(required_delta, 4)
+
+        # Case 1: pure literal `set` writers (repeating a literal `set` never stacks additively)
+        if all_eff_ops == {"set"}:
+            set_vals = [float(eff.value) for _, effs in action_writers for eff in effs]
+            any_satisfies = any(
+                (gc.op == "gte" and v >= target_val)
+                or (gc.op == "gt" and v > target_val)
+                or (gc.op == "lte" and v <= target_val)
+                or (gc.op == "lt" and v < target_val)
+                or (gc.op == "eq" and v == target_val)
+                for v in set_vals
+            )
+            if any_satisfies:
+                continue
+            if gc.op == "eq":
+                leverage_gaps.append({
+                    "ref": gc.ref,
+                    "condition": gc.describe(),
+                    "direction": direction,
+                    "currentValue": round(cur_val, 4),
+                    "targetValue": round(target_val, 4),
+                    "goalDelta": req_delta_r,
+                    "availableSetValues": sorted({round(v, 4) for v in set_vals}),
+                    "maxSingleEffect": None,
+                    "hasRepeatablePositiveWriter": False,
+                    "remainingShortfall": None,
+                    "minStepsNeeded": None,
+                    "reachableWithGreaterDepth": False,
+                    "diagnosisCode": "eq_exact_target_unreachable_by_literal_set",
+                })
+                continue
+            set_progs = [
+                (v - cur_val) if direction == "increase" else (cur_val - v)
+                for v in set_vals
+            ]
+            best_prog = max(set_progs) if set_progs else 0.0
+            if best_prog <= 0.0:
+                leverage_gaps.append({
+                    "ref": gc.ref,
+                    "condition": gc.describe(),
+                    "direction": direction,
+                    "currentValue": round(cur_val, 4),
+                    "targetValue": round(target_val, 4),
+                    "goalDelta": req_delta_r,
+                    "maxSingleEffect": 0.0,
+                    "hasRepeatablePositiveWriter": False,
+                    "maxAchievableAcrossAllNonRepeatable": 0.0,
+                    "remainingShortfall": req_delta_r,
+                    "minStepsNeeded": None,
+                    "impliedPerStepAtCurrentDepth": round(required_delta / max(1, max_depth), 4),
+                    "reachableWithGreaterDepth": False,
+                    "diagnosisCode": "no_positive_progress_writer",
+                })
+            else:
+                best_r = round(best_prog, 4)
+                shortfall = round(max(0.0, required_delta - best_prog), 4)
+                leverage_gaps.append({
+                    "ref": gc.ref,
+                    "condition": gc.describe(),
+                    "direction": direction,
+                    "currentValue": round(cur_val, 4),
+                    "targetValue": round(target_val, 4),
+                    "goalDelta": req_delta_r,
+                    "maxSingleEffect": best_r,
+                    "hasRepeatablePositiveWriter": False,
+                    "maxAchievableAcrossAllNonRepeatable": best_r,
+                    "maxAchievableWithinDepth": best_r,
+                    "remainingShortfall": shortfall,
+                    "minStepsNeeded": None,
+                    "impliedPerStepAtCurrentDepth": round(required_delta / max(1, max_depth), 4),
+                    "reachableWithGreaterDepth": False,
+                    "diagnosisCode": "action_capacity_insufficient_missing_lever",
+                })
+            continue
+
+        # Case 2: pure literal `add` writers
+        def _is_self_disabling_without_restorer(act: Action) -> bool:
+            if not act.preconditions:
+                return False
+            act_written_refs = {e.ref for e in act.effects}
+            mutated_preconds = [p for p in act.preconditions if p.ref in act_written_refs]
+            if not mutated_preconds:
+                return False
+            probe_st = init_state.clone()
+            for e in act.effects:
+                try:
+                    e.apply(probe_st)
+                except Exception:
+                    return False
+            for p in mutated_preconds:
+                if p.evaluate(probe_st) == "false":
+                    # Check whether any OTHER action or propagation rule can restore p.ref
+                    other_writes = any(
+                        e.ref == p.ref
+                        for other in actions
+                        if other.id != act.id
+                        for e in other.effects
+                    ) or (p.ref in prop_target_refs) or (p.ref.split(".")[-1] in prop_target_attrs)
+                    if not other_writes:
+                        return True
+            return False
+
+        rep_deltas: list[float] = []
+        non_rep_deltas: list[float] = []
+        self_disabling_rep_ids: list[str] = []
+        for act, effs in action_writers:
+            add_sum = sum(
+                float(eff.value) if direction == "increase" else -float(eff.value)
+                for eff in effs
+            )
+            if add_sum > 0.0:
+                if act.repeatable:
+                    if _is_self_disabling_without_restorer(act):
+                        self_disabling_rep_ids.append(act.id)
+                        non_rep_deltas.append(add_sum)
+                    else:
+                        rep_deltas.append(add_sum)
+                else:
+                    non_rep_deltas.append(add_sum)
+
+        all_pos = rep_deltas + non_rep_deltas
+        max_single = round(max(all_pos), 4) if all_pos else 0.0
+
+        if max_single <= 0.0:
+            leverage_gaps.append({
+                "ref": gc.ref,
+                "condition": gc.describe(),
+                "direction": direction,
+                "currentValue": round(cur_val, 4),
+                "targetValue": round(target_val, 4),
+                "goalDelta": req_delta_r,
+                "maxSingleEffect": 0.0,
+                "hasRepeatablePositiveWriter": False,
+                "maxAchievableAcrossAllNonRepeatable": 0.0,
+                "remainingShortfall": req_delta_r,
+                "minStepsNeeded": None,
+                "impliedPerStepAtCurrentDepth": round(required_delta / max(1, max_depth), 4),
+                "reachableWithGreaterDepth": False,
+                "diagnosisCode": "no_positive_progress_writer",
+            })
+            continue
+
+        non_rep_sorted = sorted(non_rep_deltas, reverse=True)
+        if not rep_deltas:
+            max_total_non_rep = round(sum(non_rep_sorted), 4)
+            max_within_depth = round(sum(non_rep_sorted[:max_depth]), 4)
+            if not _meets(max_total_non_rep):
+                shortfall = round(max(0.0, required_delta - max_total_non_rep), 4)
+                min_at_single = (
+                    int(math.floor(required_delta / max_single)) + 1
+                    if strict_ineq
+                    else int(math.ceil(required_delta / max_single))
+                )
+                leverage_gaps.append({
+                    "ref": gc.ref,
+                    "condition": gc.describe(),
+                    "direction": direction,
+                    "currentValue": round(cur_val, 4),
+                    "targetValue": round(target_val, 4),
+                    "goalDelta": req_delta_r,
+                    "maxSingleEffect": max_single,
+                    "hasRepeatablePositiveWriter": False,
+                    "repeatableButSelfDisabling": bool(self_disabling_rep_ids),
+                    "selfDisablingRepeatableActions": self_disabling_rep_ids,
+                    "maxAchievableAcrossAllNonRepeatable": max_total_non_rep,
+                    "maxAchievableWithinDepth": max_within_depth,
+                    "remainingShortfall": shortfall,
+                    "minActionsAtMaxSingleEffect": max(1, min_at_single),
+                    "minStepsNeeded": None,
+                    "impliedPerStepAtCurrentDepth": round(required_delta / max(1, max_depth), 4),
+                    "reachableWithGreaterDepth": False,
+                    "diagnosisCode": "action_capacity_insufficient_missing_lever",
+                })
+            elif not _meets(max_within_depth):
+                acc = 0.0
+                steps_needed = 0
+                for d in non_rep_sorted:
+                    acc += d
+                    steps_needed += 1
+                    if _meets(acc):
+                        break
+                leverage_gaps.append({
+                    "ref": gc.ref,
+                    "condition": gc.describe(),
+                    "direction": direction,
+                    "currentValue": round(cur_val, 4),
+                    "targetValue": round(target_val, 4),
+                    "goalDelta": req_delta_r,
+                    "maxSingleEffect": max_single,
+                    "hasRepeatablePositiveWriter": False,
+                    "maxAchievableAcrossAllNonRepeatable": max_total_non_rep,
+                    "maxAchievableWithinDepth": max_within_depth,
+                    "remainingShortfall": round(max(0.0, required_delta - max_within_depth), 4),
+                    "minStepsNeeded": steps_needed,
+                    "impliedPerStepAtCurrentDepth": round(required_delta / max(1, max_depth), 4),
+                    "reachableWithGreaterDepth": True,
+                    "diagnosisCode": "depth_insufficient_for_required_leverage",
+                })
+        else:
+            best_rep = max(rep_deltas)
+            better_non_rep = [d for d in non_rep_sorted if d > best_rep]
+            # Exact upper bound achievable in `max_depth` steps
+            take_non_rep = better_non_rep[:max_depth]
+            rem_steps = max(0, max_depth - len(take_non_rep))
+            max_within_depth = round(sum(take_non_rep) + rem_steps * best_rep, 4)
+            if not _meets(max_within_depth):
+                acc = 0.0
+                steps_needed = 0
+                for d in better_non_rep:
+                    acc += d
+                    steps_needed += 1
+                    if _meets(acc):
+                        break
+                if not _meets(acc):
+                    rem = required_delta - acc
+                    extra = (
+                        int(math.floor(rem / best_rep)) + 1
+                        if strict_ineq
+                        else int(math.ceil(rem / best_rep))
+                    )
+                    steps_needed += max(1, extra)
+                leverage_gaps.append({
+                    "ref": gc.ref,
+                    "condition": gc.describe(),
+                    "direction": direction,
+                    "currentValue": round(cur_val, 4),
+                    "targetValue": round(target_val, 4),
+                    "goalDelta": req_delta_r,
+                    "maxSingleEffect": max_single,
+                    "hasRepeatablePositiveWriter": True,
+                    "maxRepeatableSingleEffect": round(best_rep, 4),
+                    "maxAchievableWithinDepth": max_within_depth,
+                    "remainingShortfall": round(max(0.0, required_delta - max_within_depth), 4),
+                    "minStepsNeeded": steps_needed,
+                    "impliedPerStepAtCurrentDepth": round(required_delta / max(1, max_depth), 4),
+                    "reachableWithGreaterDepth": True,
+                    "diagnosisCode": "depth_insufficient_for_required_leverage",
+                })
+
+    structural_gap = {
+        "requiredGoalRefs": required_refs,
+        "unsatisfiedGoalRefs": unsatisfied_refs,
+        "coveredRefs": covered_refs,
+        "missingProducerRefs": missing_producer_refs,
+        "hasUncoveredGoalRef": bool(missing_producer_refs),
+    }
+    return structural_gap, leverage_gaps
+
+
+def plan(
+    initial_state: WorldState,
+    goal: Goal,
+    actions: list[Action],
+    prop_rules: list[PropagationRule],
+    constraints: list[Constraint],
+    *,
+    max_depth: int = 3,
+    require_hard_constraints: bool = True,
+    max_states: int = 256,
+    memoize: bool = True,
+    require_proven_hard_constraints: bool = False,
+) -> dict[str, Any]:
+    """Operator 6: Forward BFS Goal Planner + Explicit Structural & Leverage-Gap Diagnostics.
+
+    Hard constraints with `scope="final"` (default) are judged on the goal state, as before.
+    Hard constraints with `scope="path"` are invariants: with `require_hard_constraints=True`
+    a path is abandoned at the first state that violates one, and the rejection is reported
+    under `hard_constraint_conflict`.
+
+    A hard constraint whose predicates cannot be evaluated (missing state) is not a violation,
+    so such plans still count as reachable, but every plan records `pendingHardPredicates`
+    (final-state constraints at the goal plus path invariants along the way), and the result
+    separates `provenReachable` from `reachable` with `reachabilityStatus` in
+    {"proven", "pending_facts", "unreachable", "undetermined_truncated"}. "unreachable" means
+    the search within `max_depth` was exhausted; when nothing was found because `max_states`
+    cut the search short, the status is "undetermined_truncated". The default search stops at the first goal
+    state of each path, so `provenReachable=False` only says that none of the plans found
+    is proven. With `require_proven_hard_constraints=True`, plans with pending facts are
+    listed under `pendingPlans`, do not count as reachable, and the search continues past
+    them to look for proven plans. That flag only applies together with
+    `require_hard_constraints=True`.
+
+    The initial state is the first state of every path: with `require_hard_constraints=True`,
+    if it already violates a hard path invariant nothing is reachable.
+
+    When `memoize=True` (default), deduplicates search states by `(canonical_signature, used_non_repeatable)`
+    while allowing strictly lower-cost paths to re-enter (`cost < best_cost_seen`), counting `memoHits`.
+    When `memoize=False`, disables state deduplication completely (full path expansion for ablation;
+    `statesExpanded` counts every enqueued expansion including strictly cheaper re-entries).
+    """
+    action_by_id = {a.id: a for a in actions}
+    init_prop = propagate(initial_state, prop_rules)
+    init_chk = check(init_prop["finalState"], constraints)
+    strict = bool(require_proven_hard_constraints and require_hard_constraints)
+    init_pending = tuple(sorted(init_chk["unknownHardPredicates"]))
+    init_inv_violated, init_inv_unknown = _path_invariant_status(init_chk, constraints)
+    init_path_pending = tuple(sorted(init_inv_unknown))
+    if require_hard_constraints and init_inv_violated:
+        return {
+            "goalId": goal.id,
+            "goalLabel": goal.label,
+            "reachable": False,
+            "provenReachable": False,
+            "reachabilityStatus": "unreachable",
+            "alreadySatisfied": False,
+            "planCount": 0,
+            "plans": [],
+            "pendingPlans": [],
+            "statesExpanded": 0,
+            "memoizeEnabled": bool(memoize),
+            "memoHits": 0,
+            "truncated": False,
+            "failureReasonCodes": ["hard_constraint_conflict"],
+            "primaryFailureReasonCode": "hard_constraint_conflict",
+            "structuralGap": None,
+            "leverageGap": [],
+            "uncomputableOrBlockedReasons": [
+                f"The start state already violates path invariant(s) {init_inv_violated}; every path starts in violation, so nothing is reachable"
+            ],
+        }
+    if goal.is_satisfied(init_prop["finalState"]) and (not require_hard_constraints or init_chk["hardConstraintsOk"]):
+        init_plan = {
+            "actionPath": [],
+            "actionLabels": [],
+            "totalCost": 0.0,
+            "finalState": init_prop["finalState"],
+            "hardConstraintsProvenOk": init_chk["hardConstraintsOk"] and not init_pending,
+            "hardConstraintStatus": init_chk["hardConstraintStatus"],
+            "pendingHardPredicates": list(init_pending),
+        }
+        if not (strict and init_pending):
+            return {
+                "goalId": goal.id,
+                "goalLabel": goal.label,
+                "reachable": True,
+                "provenReachable": init_plan["hardConstraintsProvenOk"],
+                "reachabilityStatus": "proven" if init_plan["hardConstraintsProvenOk"] else "pending_facts",
+                "alreadySatisfied": True,
+                "plans": [init_plan],
+                "pendingPlans": [],
+                "memoizeEnabled": bool(memoize),
+                "memoHits": 0,
+                "failureReasonCodes": [],
+                "primaryFailureReasonCode": None,
+                "structuralGap": None,
+                "leverageGap": [],
+                "uncomputableOrBlockedReasons": [],
+            }
+        # Strict mode: the goal already holds but hard facts are missing. Record the empty
+        # plan as pending and keep searching for a plan that proves them.
+        initial_pending_plan: dict[str, Any] | None = init_plan
+    else:
+        initial_pending_plan = None
+
+    queue: deque[tuple[WorldState, list[str], list[str], set[str], float, tuple[str, ...]]] = deque([
+        (initial_state.clone(), [], [], set(), 0.0, init_path_pending)
+    ])
+
+    def _memo_key(sig: str, used_ids: set[str], path_pending: tuple[str, ...]) -> tuple[Any, ...]:
+        # A cheaper path with pending path-invariant facts must not hide a dearer path to the
+        # same state whose invariants are proven, so the pending set is part of the key. It is
+        # always empty when no `scope="path"` constraint exists, so memoisation of existing
+        # problems is unchanged.
+        return (sig, frozenset(used_ids), frozenset(path_pending))
+
+    best_cost_seen: dict[tuple[Any, ...], float] = {
+        _memo_key(initial_state.canonical_signature(), set(), init_path_pending): 0.0
+    }
+    found_plans: list[dict[str, Any]] = []
+    pending_plans: list[dict[str, Any]] = [initial_pending_plan] if initial_pending_plan else []
+    expanded = 0
+    memo_hits = 0
+    truncated = False
+    unknown_blockers: set[str] = set()
+    hard_constraint_rejections: set[str] = set()
+
+    while queue:
+        cur_state, path_ids, path_labels, used, cost, path_pending = queue.popleft()
+        if len(path_ids) >= max_depth:
+            continue
+
+        enum_res = enumerate_actions(cur_state, actions, constraints, used_non_repeatable=used)
+        for b in enum_res["blockedActions"]:
+            if b["reason"] == "precondition_unknown_missing_state":
+                unknown_blockers.add(f"Action `{b['actionId']}` is missing state fields {b['unknownPreconditions']}")
+
+        for la in enum_res["legalActions"]:
+            act = action_by_id[la["actionId"]]
+            step_res = _apply_step(cur_state, act, prop_rules, constraints)
+            nxt = step_res["state"]
+            chk = step_res["constraintCheck"]
+            new_path = path_ids + [act.id]
+            new_labels = path_labels + [act.label]
+            new_cost = round(cost + act.cost, 4)
+            inv_violated, inv_unknown = _path_invariant_status(chk, constraints)
+            new_path_pending = tuple(sorted(set(path_pending) | set(inv_unknown)))
+
+            if require_hard_constraints and inv_violated:
+                for cid in inv_violated:
+                    hard_constraint_rejections.add(f"Path {new_path} violates path invariant `{cid}` on the way; not expanded further")
+                continue
+
+            if goal.is_satisfied(nxt):
+                if (not require_hard_constraints) or chk["hardConstraintsOk"]:
+                    plan_pending = tuple(sorted(set(new_path_pending) | set(chk["unknownHardPredicates"])))
+                    plan_rec = {
+                        "actionPath": new_path,
+                        "actionLabels": new_labels,
+                        "totalCost": new_cost,
+                        "hardConstraintsOk": chk["hardConstraintsOk"],
+                        "hardConstraintsProvenOk": chk["hardConstraintsOk"] and not plan_pending,
+                        "hardConstraintStatus": (
+                            "violated" if not chk["hardConstraintsOk"]
+                            else ("unknown_pending_facts" if plan_pending else "proven_satisfied")
+                        ),
+                        "pendingHardPredicates": list(plan_pending),
+                        "finalState": nxt,
+                    }
+                    if strict and plan_pending:
+                        # Keep searching past an unproven goal state: a later action may
+                        # establish the missing facts and yield a proven plan.
+                        pending_plans.append(plan_rec)
+                    else:
+                        found_plans.append(plan_rec)
+                        continue
+                else:
+                    for v in chk["violated"]:
+                        if v["severity"] == "hard":
+                            hard_constraint_rejections.add(f"Path {new_path} meets the goal but violates hard constraint `{v['constraintId']}`")
+
+            new_used = set(used)
+            if not act.repeatable:
+                new_used.add(act.id)
+            if memoize:
+                memo_key = _memo_key(nxt.canonical_signature(), new_used, new_path_pending)
+                prev_cost = best_cost_seen.get(memo_key)
+                if prev_cost is not None and new_cost >= prev_cost:
+                    memo_hits += 1
+                    continue
+                if expanded >= max_states:
+                    truncated = True
+                    continue
+                best_cost_seen[memo_key] = new_cost
+            else:
+                if expanded >= max_states:
+                    truncated = True
+                    continue
+            expanded += 1
+            queue.append((nxt, new_path, new_labels, new_used, new_cost, new_path_pending))
+
+    found_plans.sort(key=lambda p: (len(p["actionPath"]), p["totalCost"], p["actionPath"]))
+    pending_plans.sort(key=lambda p: (len(p["actionPath"]), p["totalCost"], p["actionPath"]))
+    reasons: list[str] = []
+    reason_codes: list[str] = []
+    structural_gap: dict[str, Any] | None = None
+    leverage_gaps: list[dict[str, Any]] = []
+
+    if not found_plans:
+        structural_gap, leverage_gaps = _analyze_plan_failure_gaps(
+            init_prop["finalState"],
+            goal,
+            actions,
+            prop_rules,
+            max_depth=max_depth,
+        )
+        missing_set = set(structural_gap["missingProducerRefs"])
+        for gc in goal.conditions:
+            if not gc.holds(init_prop["finalState"]) and gc.ref in missing_set:
+                if "missing_goal_producer" not in reason_codes:
+                    reason_codes.append("missing_goal_producer")
+                reasons.append(
+                    f"Goal condition `{gc.describe()}` has no writer among the current actions and propagation rules: an action or rule is missing, so the goal is unreachable or cannot be computed"
+                )
+        if unknown_blockers:
+            reason_codes.append("missing_precondition_state")
+            reasons.extend(sorted(unknown_blockers))
+        for lg in leverage_gaps:
+            dcode = lg["diagnosisCode"]
+            if dcode in (
+                "action_capacity_insufficient_missing_lever",
+                "no_positive_progress_writer",
+                "eq_exact_target_unreachable_by_literal_set",
+            ):
+                if "action_capacity_insufficient_missing_lever" not in reason_codes:
+                    reason_codes.append("action_capacity_insufficient_missing_lever")
+                if dcode == "eq_exact_target_unreachable_by_literal_set":
+                    reasons.append(
+                        f"Goal condition `{lg['condition']}` needs an exact value, but the existing literal set actions can only set "
+                        f"{lg['availableSetValues']}, never the target value {lg['targetValue']}"
+                    )
+                elif dcode == "no_positive_progress_writer":
+                    reasons.append(
+                        f"Goal condition `{lg['condition']}` has a leverage gap (missing action capability): "
+                        f"no existing operator moves it in the needed direction ({lg['direction']} {lg['goalDelta']}); an action is missing"
+                    )
+                else:
+                    self_dis_note = (
+                        f" (note: repeatable action(s) {lg['selfDisablingRepeatableActions']} break their own preconditions and nothing restores them)"
+                        if lg.get("repeatableButSelfDisabling")
+                        else ""
+                    )
+                    reasons.append(
+                        f"Goal condition `{lg['condition']}` has a leverage gap (missing action capability): goal delta {lg['goalDelta']}, "
+                        f"largest single effect {lg['maxSingleEffect']}, all one-shot actions together reach only "
+                        f"{lg['maxAchievableAcrossAllNonRepeatable']} (short by {lg['remainingShortfall']}); "
+                        f"more depth will not help: a new action or repeatable operator of size >= {lg['remainingShortfall']} is missing{self_dis_note}"
+                    )
+            elif dcode == "depth_insufficient_for_required_leverage":
+                if "depth_insufficient_for_required_leverage" not in reason_codes:
+                    reason_codes.append("depth_insufficient_for_required_leverage")
+                reasons.append(
+                    f"Goal condition `{lg['condition']}` needs more depth: goal delta {lg['goalDelta']}, "
+                    f"largest single effect {lg['maxSingleEffect']}, at least {lg['minStepsNeeded']} steps needed"
+                    f" (current max_depth={max_depth}), or a new action of size >= {lg['impliedPerStepAtCurrentDepth']} per step within this depth"
+                )
+        if pending_plans:
+            reason_codes.append("hard_constraint_pending_facts")
+            pend_preds = sorted({p_desc for pp in pending_plans for p_desc in pp["pendingHardPredicates"]})
+            reasons.append(
+                f"{len(pending_plans)} path(s) reach the goal, but hard-constraint facts are missing {pend_preds}; "
+                "with require_proven_hard_constraints=True they do not count as reachable"
+            )
+        if hard_constraint_rejections:
+            reason_codes.append("hard_constraint_conflict")
+            reasons.extend(sorted(hard_constraint_rejections))
+        if truncated:
+            reason_codes.append("state_budget_truncated")
+            reasons.append(f"State space exceeded max_states={max_states}; deeper paths were not exhausted")
+        if not reason_codes:
+            reason_codes.append("no_legal_combination_within_depth")
+            reasons.append(f"No legal action sequence within max_depth={max_depth} meets the goal and the hard constraints")
+
+    return {
+        "goalId": goal.id,
+        "goalLabel": goal.label,
+        "reachable": len(found_plans) > 0,
+        "provenReachable": any(p["hardConstraintsProvenOk"] for p in found_plans),
+        "reachabilityStatus": (
+            ("undetermined_truncated" if truncated else "unreachable") if not found_plans
+            else ("proven" if any(p["hardConstraintsProvenOk"] for p in found_plans) else "pending_facts")
+        ),
+        "alreadySatisfied": False,
+        "planCount": len(found_plans),
+        "plans": found_plans,
+        "pendingPlans": pending_plans,
+        "statesExpanded": expanded,
+        "memoizeEnabled": bool(memoize),
+        "memoHits": memo_hits,
+        "truncated": truncated,
+        "failureReasonCodes": reason_codes,
+        "primaryFailureReasonCode": reason_codes[0] if reason_codes else None,
+        "structuralGap": structural_gap,
+        "leverageGap": leverage_gaps,
+        "uncomputableOrBlockedReasons": reasons,
+    }
+
+
+def explain(
+    branch: dict[str, Any],
+    *,
+    observation: Observation | None = None,
+) -> dict[str, Any]:
+    """Operator 7: Structured causal path explanation + partial-observation blind-spot diff."""
+    chain: list[dict[str, Any]] = []
+    for st in branch["steps"]:
+        chain.append({
+            "tick": st["tick"],
+            "trigger": st["actionLabel"],
+            "firstOrder": [e for e in st["propagationEvents"] if e["hop"] == 1],
+            "secondOrder": [e for e in st["propagationEvents"] if e["hop"] >= 2],
+            "hardConstraintsOk": st["hardConstraintsOk"],
+            "violatedConstraints": st["violatedConstraints"],
+        })
+
+    obs_report = observation.snapshot(branch["finalState"]) if observation is not None else None
+    blind_spots: list[str] = []
+    if obs_report is not None:
+        for ref, actual in obs_report["hiddenActual"].items():
+            blind_spots.append(f"Observer `{obs_report['observerId']}` cannot see `{ref}` (actual value={actual!r})")
+
+    summary_lines: list[str] = []
+    for item in chain:
+        fo = "; ".join(f"{e['source']}->{e['target']}({e['ruleLabel']})" for e in item["firstOrder"]) or "no direct propagation"
+        so = "; ".join(f"{e['source']}->{e['target']}({e['ruleLabel']})" for e in item["secondOrder"]) or "no second-order propagation"
+        summary_lines.append(
+            f"t={item['tick']} action[{item['trigger']}] -> first-order[{fo}] -> second-order[{so}]"
+            + (f" -> violates {item['violatedConstraints']}" if item["violatedConstraints"] else " -> constraints ok")
+        )
+
+    return {
+        "branchId": branch["branchId"],
+        "actionPath": branch["actionPath"],
+        "causalChain": chain,
+        "summaryLines": summary_lines,
+        "observation": obs_report,
+        "observerBlindSpots": blind_spots,
+    }

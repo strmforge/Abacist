@@ -1,0 +1,199 @@
+"""World ledger, store and questions: evidence travels with every answer."""
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from abacist import StaleRevision, Store, WorldError, build, check_now, missing_facts, reachable, what_if, without_actor
+
+
+def claim(cid, ref, value, evidence="observed", source="test fixture", **kw):
+    return {"kind": "claim", "id": cid, "ref": ref, "value": value, "evidence": evidence, "source": source, **kw}
+
+
+def migration_world(worker_evidence="reported"):
+    """Two services read a database; the schema may only move once both can read the new one."""
+    return [
+        {"kind": "entity", "id": "db", "type": "store"},
+        {"kind": "entity", "id": "api", "type": "service"},
+        {"kind": "entity", "id": "worker", "type": "service"},
+        claim("c-db", "entity.db.schema", 1, source="SELECT max(version) FROM schema_migrations -> 1"),
+        claim("c-api", "entity.api.max_schema", 1, source="api/db.py line 12 pins schema 1"),
+        claim("c-worker", "entity.worker.max_schema", 1, worker_evidence, source="worker owner said so"),
+        {"kind": "action", "id": "deploy_api", "actor": "release", "effects": [["entity.api.max_schema", "set", 2]]},
+        {"kind": "action", "id": "deploy_worker", "actor": "release", "effects": [["entity.worker.max_schema", "set", 2]]},
+        {"kind": "action", "id": "migrate", "actor": "dba", "pre": [["entity.db.schema", "eq", 1]],
+         "effects": [["entity.db.schema", "set", 2]]},
+        {"kind": "constraint", "id": "readable", "label": "every service can read the current schema", "scope": "path",
+         "when": [["entity.api.max_schema", "gte_ref", "entity.db.schema"],
+                  ["entity.worker.max_schema", "gte_ref", "entity.db.schema"]]},
+        {"kind": "goal", "id": "migrated", "when": [["entity.db.schema", "eq", 2]]},
+    ]
+
+
+class TestQuestions(unittest.TestCase):
+    def test_plan_respects_the_invariant_and_names_its_weakest_fact(self) -> None:
+        r = reachable(build(migration_world()), "migrated")
+        self.assertEqual(r["answer"], "yes")
+        steps = [s["action"] for s in r["plan"]["steps"]]
+        self.assertEqual(steps[-1], "migrate")
+        self.assertEqual(sorted(steps[:2]), ["deploy_api", "deploy_worker"])
+        self.assertEqual(r["basis"], "depends_on_reports")
+        self.assertEqual(r["dependsOn"][0]["ref"], "entity.worker.max_schema")
+        self.assertEqual(r["dependsOn"][0]["evidence"], "reported")
+
+    def test_all_observed_facts_give_an_observed_basis(self) -> None:
+        self.assertEqual(reachable(build(migration_world("observed")), "migrated")["basis"], "observed")
+
+    def test_contradicting_sources_leave_the_field_unknown(self) -> None:
+        w = migration_world() + [claim("c-worker2", "entity.worker.max_schema", 2, source="deploy log says v2")]
+        b = build(w)
+        self.assertEqual([c["ref"] for c in b.contested], ["entity.worker.max_schema"])
+        self.assertNotIn("max_schema", b.state.entities["worker"].attrs)
+        r = reachable(b, "migrated")
+        self.assertEqual(r["answer"], "yes_if_facts")
+        self.assertTrue(r["plan"]["pendingHardFacts"])
+        self.assertEqual(r["contested"][0]["ref"], "entity.worker.max_schema")
+
+    def test_supersedes_resolves_a_contradiction(self) -> None:
+        w = migration_world() + [claim("c-worker2", "entity.worker.max_schema", 1, source="worker/db.py line 40",
+                                       supersedes=["c-worker"])]
+        r = reachable(build(w), "migrated")
+        self.assertEqual(r["basis"], "observed")
+
+    def test_missing_fact_that_nothing_produces_is_asked_for(self) -> None:
+        w = migration_world() + [
+            {"kind": "action", "id": "announce", "pre": [["var.maintenance_window_open", "eq", True]],
+             "effects": [["var.announced", "set", True]]},
+            {"kind": "goal", "id": "announced", "when": [["var.announced", "eq", True]]},
+        ]
+        b = build(w)
+        mf = missing_facts(b)
+        self.assertEqual([m["ref"] for m in mf], ["var.maintenance_window_open"])
+        r = reachable(b, "announced")
+        self.assertEqual(r["answer"], "not_within_depth")
+        self.assertEqual(r["missingFacts"][0]["ref"], "var.maintenance_window_open")
+
+    def test_closed_world_turns_not_recorded_into_a_known_default(self) -> None:
+        base = [
+            {"kind": "entity", "id": "m1", "type": "module"},
+            {"kind": "entity", "id": "m2", "type": "module"},
+            claim("c1", "entity.m1.calls_old", False, source="grep -n old_fn m1/ -> no hits"),
+            {"kind": "action", "id": "remove_old",
+             "pre": [["entity.m1.calls_old", "eq", False], ["entity.m2.calls_old", "eq", False]],
+             "effects": [["var.removed", "set", True]]},
+            {"kind": "goal", "id": "removed", "when": [["var.removed", "eq", True]]},
+        ]
+        open_world = reachable(build(base), "removed")
+        self.assertEqual(open_world["answer"], "not_within_depth")
+        self.assertEqual(open_world["missingFacts"][0]["ref"], "entity.m2.calls_old")
+        closed = base + [{"kind": "closed", "id": "k1", "entity_type": "module", "attr": "calls_old",
+                          "default": False, "source": "grep -rn old_fn over the whole repository"}]
+        r = reachable(build(closed), "removed")
+        self.assertEqual(r["answer"], "yes")
+        self.assertEqual(r["basis"], "observed")
+        m2 = next(f for f in r["dependsOn"] if f["ref"] == "entity.m2.calls_old")
+        self.assertEqual(m2["evidence"], "closed")
+
+    def test_reading_an_unrecorded_field_as_absent_is_an_assumption(self) -> None:
+        w = [
+            {"kind": "entity", "id": "a", "type": "person"},
+            {"kind": "entity", "id": "b", "type": "person"},
+            claim("c1", "entity.a.knows:plan", "north"),
+            {"kind": "schema", "id": "tell", "params": {"s": {"type": "person"}, "l": {"type": "person"}},
+             "distinct": [["s", "l"]],
+             "pre": [["entity.{s}.knows:plan", "exists"], ["entity.{l}.knows:plan", "missing"]],
+             "effects": [["entity.{l}.knows:plan", "set_ref", "entity.{s}.knows:plan"]]},
+            {"kind": "goal", "id": "b_knows", "when": [["entity.b.knows:plan", "eq", "north"]]},
+        ]
+        r = reachable(build(w), "b_knows")
+        self.assertEqual(r["answer"], "yes")
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+        absent = next(f for f in r["dependsOn"] if f["ref"] == "entity.b.knows:plan")
+        self.assertEqual(absent["evidence"], "absent")
+        closed = w + [{"kind": "closed", "id": "k", "entity_type": "person", "attr": "knows:plan", "default": None,
+                       "source": "everyone who was told is listed above"}]
+        self.assertEqual(reachable(build(closed), "b_knows")["basis"], "observed")
+
+    def test_what_if_and_without_actor(self) -> None:
+        entries = migration_world("observed")
+        wi = what_if(entries, [{"ref": "entity.worker.max_schema", "value": 2}], ["migrated"])
+        row = wi["goals"][0]
+        self.assertEqual(row["after"]["basis"], "hypothetical")
+        self.assertEqual((row["before"]["cost"], row["after"]["cost"]), (3.0, 2.0))
+        self.assertTrue(row["changed"])
+        broken = what_if(entries, [{"ref": "entity.db.schema", "value": 2}], ["migrated"])
+        # The goal holds at once, but the start breaks the invariant: the answer is "no", and why.
+        self.assertEqual(broken["goals"][0]["after"]["answer"], "no")
+        self.assertEqual(broken["goals"][0]["after"]["basis"], "hypothetical")
+        self.assertEqual(broken["constraintChanges"], [{"constraint": "readable", "before": "satisfied", "after": "violated"}])
+        wa = without_actor(build(entries), "migrated", "dba")
+        self.assertFalse(wa["independentOfActor"])
+        self.assertEqual(wa["withActor"]["answer"], "yes")
+
+    def test_check_now_reports_status_with_evidence(self) -> None:
+        rows = check_now(build(migration_world()))["constraints"]
+        self.assertEqual(rows[0]["status"], "satisfied")
+        self.assertEqual(rows[0]["basis"], "depends_on_reports")
+
+    def test_budget_cut_is_undetermined(self) -> None:
+        r = reachable(build(migration_world()), "migrated", max_states=1)
+        self.assertEqual(r["answer"], "undetermined")
+
+
+class TestValidation(unittest.TestCase):
+    def test_claims_need_evidence_and_a_source(self) -> None:
+        store = Store(tempfile.mkdtemp())
+        h = store.create("t")
+        with self.assertRaises(WorldError) as ctx:
+            store.append(h, [{"kind": "claim", "id": "c", "ref": "var.x", "value": 1, "evidence": "probably", "source": ""}])
+        msg = " ".join(ctx.exception.errors)
+        self.assertIn("evidence", msg)
+        self.assertIn("source", msg)
+
+    def test_a_rejected_batch_changes_nothing(self) -> None:
+        store = Store(tempfile.mkdtemp())
+        h = store.create("t")
+        with self.assertRaises(WorldError):
+            store.append(h, [claim("ok", "var.x", 1), {"kind": "goal", "id": "g", "when": []}])
+        self.assertEqual(store.load(h)[2], [])
+
+
+class TestStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = Path(tempfile.mkdtemp())
+        self.store = Store(self.dir)
+
+    def test_handles_revisions_and_stale_writes(self) -> None:
+        h0 = self.store.create("Release plan")
+        h1 = self.store.append(h0, migration_world()[:3])
+        self.assertNotEqual(h0, h1)
+        with self.assertRaises(StaleRevision):
+            self.store.append(h0, [claim("late", "var.y", 1)])
+        h2 = self.store.append(h1, [claim("c", "var.y", 1)])
+        self.assertEqual(len(self.store.load(h1)[2]), 3)
+        self.assertEqual(len(self.store.load(h2)[2]), 4)
+        self.assertEqual(self.store.load(h2.split("@")[0])[1][:16], h2.split("@")[1])
+
+    def test_same_entries_give_the_same_revision_in_another_store(self) -> None:
+        other = Store(tempfile.mkdtemp())
+        a = self.store.append(self.store.create("x", world_id="same"), migration_world())
+        b = other.append(other.create("y", world_id="same"), migration_world())
+        self.assertEqual(a, b)
+
+    def test_hand_edited_file_is_detected(self) -> None:
+        h = self.store.append(self.store.create("t", world_id="edit-me"), [claim("c", "var.x", 1)])
+        p = self.dir / "edit-me.jsonl"
+        lines = p.read_text(encoding="utf-8").splitlines()
+        row = json.loads(lines[1])
+        row["entry"]["value"] = 2
+        lines[1] = json.dumps(row)
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.store.load(h)
+
+
+if __name__ == "__main__":
+    unittest.main()

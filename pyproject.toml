@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abacist"
+version = "0.1.0.dev0"
+description = "A deterministic reasoning ledger for AI agents: record facts with their evidence, then ask what is reachable, what is missing, and what an answer rests on."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mcp", "planning", "reachability", "provenance", "agents", "hallucination"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Intended Audience :: Developers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+mcp = ["mcp>=2.3,<3"]
+
+[project.scripts]
+abacist-mcp = "abacist.mcp_server:main"
+
+[project.urls]
+Repository = "https://github.com/strmforge/Abacist"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+abacist = ["skills/**/*"]

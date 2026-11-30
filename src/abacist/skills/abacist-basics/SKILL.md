@@ -1,0 +1,80 @@
+---
+name: abacist-basics
+description: How to use the Abacist tools - record facts with their evidence, describe actions and constraints, ask what is reachable, and report answers without overstating them. Read before the first Abacist call.
+---
+
+# Abacist basics
+
+Abacist is a ledger plus a search engine. You put facts and rules in; it answers what can
+happen, what is missing, and what each answer rests on. It never fills a gap for you.
+
+## 1. Open or create a world
+
+- `world_list`, or `world_new(title)`. Every call takes and returns a handle `id@revision`.
+- Always pass the handle you received last. A write against an older revision is refused;
+  read the world again (`world_show`) and redo the change.
+
+## 2. Record what you know, with where it came from
+
+One `world_record` call takes a list of entries:
+
+```json
+[
+  {"kind": "entity", "id": "api", "type": "service"},
+  {"kind": "claim", "id": "c1", "ref": "entity.api.version", "value": 3,
+   "evidence": "observed", "source": "GET /health returned version 3"}
+]
+```
+
+- `evidence` is `observed` (you saw it: a tool output, a file line, a measurement),
+  `reported` (someone said so) or `assumed` (taken as given). Do not mark something
+  `observed` unless you actually saw it in this work.
+- `source` says exactly where: the command and its output, the file and line, who said it.
+- To correct a fact, add a new claim with `"supersedes": ["c1"]`, or a `retract` entry.
+  Never record a second, different value without superseding: the two will be reported as
+  contested and the field becomes unknown.
+- References: `var.<name>`, `entity.<id>.<attr>`, `rel.<id>.active|weight|<attr>`.
+
+### Unknown is not false
+
+A field nobody recorded is unknown. If you checked everything and the answer is "none", say
+so with a `closed` entry and the search you did:
+
+```json
+{"kind": "closed", "id": "k1", "entity_type": "module", "attr": "calls_old_api",
+ "default": false, "source": "searched the whole repository for old_api(: no other hits"}
+```
+
+## 3. Describe what can be done and what must stay true
+
+- `action`: `{"id", "actor", "pre": [[ref, op, value]], "effects": [[ref, op, value]], "cost"}`.
+  Predicate ops: eq neq gt gte lt lte in exists missing, and `*_ref` forms comparing two refs.
+  Effect ops: set add set_ref add_ref max_ref.
+- `schema`: one action for every combination of parameters, e.g. anyone of type person can
+  tell anyone else; placeholders `{name}` are filled in.
+- `constraint` with `"scope": "path"`: must hold in every state (an invariant).
+  With `"scope": "final"` (default): judged on the end state only.
+- `goal`: `{"id", "when": [...]}`.
+
+## 4. Ask
+
+- `ask_reachable(world, goal)`: answer, plan, `dependsOn` (weakest fact first), `basis`,
+  `missingFacts`, `contested`.
+- `ask_without(world, goal, actor)`: does it still happen if this actor does nothing?
+- `ask_what_if(world, changes, goals)`: what changes if some facts were different.
+- `check_constraints(world)`: what holds now.
+- `simulate(world, horizon)`: every course of events for a few steps.
+
+## 5. Report honestly
+
+- `yes` with basis `observed`: you may state it as established, citing the plan.
+- `yes` with `depends_on_reports` or `depends_on_assumptions`: state the condition. Name the
+  weakest facts from `dependsOn`.
+- `yes_if_facts`: not established. List `pendingHardFacts` as open questions.
+- `not_within_depth`: only "no plan within N steps". `undetermined`: nothing is known; the
+  search budget ran out.
+- `missingFacts` and `contested` are what to find out next. Look them up with your own tools
+  or ask the user; record the answer with its source, then ask again.
+
+Abacist checks consistency, not modelling. If an action or rule is written wrongly, the answer
+follows the mistake. Keep models small and look at the plan before relying on it.
