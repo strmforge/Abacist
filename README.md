@@ -110,6 +110,15 @@ Usage guides ship as skills through the MCP Skills extension
 `abacist-story-threads`, `abacist-decisions`. Hosts that support skills load only their names
 and descriptions until needed; other hosts can read them with `abacist_guide`.
 
+Searches can take a while. With the MCP Tasks extension (`io.modelcontextprotocol/tasks`),
+a search tool call (`ask_reachable`, `ask_without`, `ask_what_if`, `simulate`) that is still
+running after two seconds (`--task-after`) is handed back as a task, if the client declared
+the extension on that call; the client polls `tasks/get` and can stop the search with
+`tasks/cancel`. Shorter calls, and calls from clients without the extension, are answered
+directly. Tasks are kept in memory by the server process: they live an hour from creation
+and end with the server. A cancelled or expired search stops at its next step rather than
+running on in the background.
+
 Example client configuration (adjust to your host):
 
 ```json
@@ -123,7 +132,7 @@ Example client configuration (adjust to your host):
 - Search is exhaustive within a budget. It suits a handful of actors and a few steps at a
   time; large models come back `undetermined`.
 - It has no probabilities. Costs are what you give it.
-- Long-running searches as MCP tasks are not implemented yet.
+- Tasks do not survive a server restart, and a task never asks for input while it runs.
 
 ## Development
 

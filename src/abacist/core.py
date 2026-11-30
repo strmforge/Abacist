@@ -16,6 +16,8 @@ results report which conclusions depend on it. Nothing in this package calls a l
 """
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import copy
 import functools
 import hashlib
@@ -23,8 +25,40 @@ import itertools
 import json
 import math
 from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Callable
+
+
+# ---------------------------------------------------------------- search guard
+class SearchCancelled(Exception):
+    """Raised inside a search when its guard asks it to stop (see `search_guard`)."""
+
+
+_GUARD: contextvars.ContextVar[Callable[[int], None] | None] = contextvars.ContextVar("abacist_search_guard",
+                                                                                     default=None)
+
+
+@contextlib.contextmanager
+def search_guard(guard: Callable[[int], None]) -> Iterator[None]:
+    """Run searches in this context under `guard`.
+
+    Every search loop calls `guard(n)` once per unit of work (a state expanded, a branch
+    grown, a joint step tried). The guard may count the work and raise `SearchCancelled`
+    to stop the search. Context variables follow the work into worker threads started with
+    `contextvars.copy_context()` (as anyio and `asyncio.to_thread` do).
+    """
+    token = _GUARD.set(guard)
+    try:
+        yield
+    finally:
+        _GUARD.reset(token)
+
+
+def _checkpoint(n: int = 1) -> None:
+    guard = _GUARD.get()
+    if guard is not None:
+        guard(n)
 
 
 def _canonical_json_default(obj: Any) -> Any:
@@ -784,6 +818,7 @@ def simulate(
             next_frontier_map[sig] = cand_node
 
         for node in frontier:
+            _checkpoint()
             node_offers: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
             offers_by_parent.append(node_offers)
             enum_res = enumerate_actions(
@@ -1505,6 +1540,7 @@ def plan(
     hard_constraint_rejections: set[str] = set()
 
     while queue:
+        _checkpoint()
         cur_state, path_ids, path_labels, used, cost, path_pending = queue.popleft()
         if len(path_ids) >= max_depth:
             continue

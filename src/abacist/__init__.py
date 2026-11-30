@@ -12,6 +12,7 @@ from .core import (
     Observation,
     PropagationRule,
     Relation,
+    SearchCancelled,
     StateEffect,
     StatePredicate,
     WorldState,
@@ -21,6 +22,7 @@ from .core import (
     explain,
     plan,
     propagate,
+    search_guard,
     simulate,
 )
 from .concurrent import actor_threads, enumerate_joint_steps, interference, plan_concurrent, simulate_concurrent

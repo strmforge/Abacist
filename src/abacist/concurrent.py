@@ -29,6 +29,7 @@ from .core import (
     PropagationRule,
     WorldState,
     _canonical_json_default,
+    _checkpoint,
     _path_invariant_status,
     check,
     enumerate_actions,
@@ -99,6 +100,7 @@ def enumerate_joint_steps(
     rejected: dict[str, int] = {}
     truncated = False
     for combo in itertools.product(*options):
+        _checkpoint()
         chosen = tuple(x for x in combo if x is not None)
         if not chosen:
             continue
@@ -184,6 +186,7 @@ def simulate_concurrent(
     for depth in range(1, horizon + 1):
         offers: list[list[tuple[tuple[Any, ...], dict[str, Any]]]] = []
         for node in frontier:
+            _checkpoint()
             js = enumerate_joint_steps(node["state"], actions, constraints,
                                        used_non_repeatable=node["used"], allow_idle=allow_idle)
             joint_truncated = joint_truncated or js["truncated"]
@@ -303,6 +306,7 @@ def plan_concurrent(
     truncated = False
     rejections: set[str] = set()
     while queue:
+        _checkpoint()
         st, path, used, cost, pending = queue.popleft()
         if len(path) >= max_ticks or (min_ticks is not None and len(path) >= min_ticks):
             continue

@@ -47,9 +47,11 @@ so with a `closed` entry and the search you did:
 
 ## 3. Describe what can be done and what must stay true
 
-- `action`: `{"id", "actor", "pre": [[ref, op, value]], "effects": [[ref, op, value]], "cost"}`.
-  Predicate ops: eq neq gt gte lt lte in exists missing, and `*_ref` forms comparing two refs.
-  Effect ops: set add set_ref add_ref max_ref.
+- `action`: `{"id", "actor", "pre": [[ref, op, value]], "effects": [[ref, op, value]], "cost",
+  "repeatable"}`. Predicate ops: eq neq gt gte lt lte in exists missing, and `*_ref` forms
+  comparing two refs. Effect ops: set add set_ref add_ref max_ref.
+- `repeatable` defaults to `false`: an action is used at most once in a plan. Set it to `true`
+  for things that can happen again (a step on a counter, another payment, a retry).
 - `schema`: one action for every combination of parameters, e.g. anyone of type person can
   tell anyone else; placeholders `{name}` are filled in.
 - `constraint` with `"scope": "path"`: must hold in every state (an invariant).

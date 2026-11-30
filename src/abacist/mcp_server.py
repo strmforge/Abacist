@@ -7,11 +7,16 @@ revision is refused, so two agents cannot silently overwrite each other.
 The server also ships its usage guides as skills (MCP Skills extension,
 "io.modelcontextprotocol/skills"): hosts that support skills load only each guide's name and
 description up front. Hosts that do not can read the same text with the `abacist_guide` tool.
+
+Searches that run longer than a couple of seconds are handed back as tasks (MCP Tasks
+extension, "io.modelcontextprotocol/tasks") to clients that declare it; see `mcp_tasks`.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -23,9 +28,13 @@ from mcp.server.mcpserver.resources import TextResource
 from mcp.shared.exceptions import MCPError
 
 from . import __version__
+from .core import SearchCancelled
+from .mcp_tasks import TasksExtension
 from .queries import check_now, reachable, simulate_summary, what_if, without_actor
 from .store import StaleRevision, Store, UnknownWorld
 from .world import EVIDENCE, Built, WorldError, build
+
+SEARCH_TOOLS = {"ask_reachable", "ask_without", "ask_what_if", "simulate"}
 
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 SKILLS_ID = "io.modelcontextprotocol/skills"
@@ -116,11 +125,22 @@ class SkillsExtension(Extension):
 
 
 # ---------------------------------------------------------------- server
-def create_server(store: Store | None = None) -> MCPServer:
+def create_server(store: Store | None = None, *, task_after: float = 2.0, task_ttl_ms: int = 3_600_000) -> MCPServer:
+    """Build the server. Search calls still running after `task_after` seconds become tasks
+    for clients that declare the tasks extension; a task lives `task_ttl_ms` from creation."""
     store = store or Store()
     skills = load_skills()
+    tasks = TasksExtension(SEARCH_TOOLS, task_after=task_after, ttl_ms=task_ttl_ms)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: Any) -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {}
+        finally:
+            tasks.stop_all()          # running searches stop at their next checkpoint
+
     server = MCPServer("abacist", title="Abacist", version=__version__, instructions=INSTRUCTIONS,
-                       extensions=[SkillsExtension(skills)])
+                       extensions=[SkillsExtension(skills), tasks], lifespan=lifespan)
 
     def open_world(world: str) -> tuple[str, list[dict[str, Any]], Built]:
         try:
@@ -128,6 +148,14 @@ def create_server(store: Store | None = None) -> MCPServer:
             return f"{wid}@{rev[:16]}", entries, build(entries)
         except (UnknownWorld, ValueError, WorldError) as exc:
             raise ToolError(str(exc)) from exc
+
+    def search(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except (KeyError, WorldError) as exc:
+            raise ToolError(str(exc)) from exc
+        except SearchCancelled as exc:
+            raise ToolError(f"search stopped: {exc}") from exc
 
     def bounded(max_depth: int, max_states: int) -> dict[str, int]:
         if not 1 <= max_depth <= 50:
@@ -198,11 +226,8 @@ def create_server(store: Store | None = None) -> MCPServer:
     def ask_reachable(world: str, goal: str | dict[str, Any], max_depth: int = 6, max_states: int = 20_000,
                       require_proven: bool = False, without_actors: list[str] | None = None) -> dict[str, Any]:
         handle, _, built = open_world(world)
-        try:
-            out = reachable(built, goal, require_proven=require_proven, without_actors=without_actors or [],
-                            **bounded(max_depth, max_states))
-        except (KeyError, WorldError) as exc:
-            raise ToolError(str(exc)) from exc
+        out = search(reachable, built, goal, require_proven=require_proven, without_actors=without_actors or [],
+                     **bounded(max_depth, max_states))
         return {"world": handle, **out}
 
     @server.tool(description=(
@@ -211,10 +236,7 @@ def create_server(store: Store | None = None) -> MCPServer:
     def ask_without(world: str, goal: str | dict[str, Any], actor: str, max_depth: int = 6,
                     max_states: int = 20_000) -> dict[str, Any]:
         handle, _, built = open_world(world)
-        try:
-            out = without_actor(built, goal, actor, **bounded(max_depth, max_states))
-        except (KeyError, WorldError) as exc:
-            raise ToolError(str(exc)) from exc
+        out = search(without_actor, built, goal, actor, **bounded(max_depth, max_states))
         return {"world": handle, **out}
 
     @server.tool(description=(
@@ -226,10 +248,7 @@ def create_server(store: Store | None = None) -> MCPServer:
         for c in changes:
             if not isinstance(c, dict) or not isinstance(c.get("ref"), str) or "value" not in c:
                 raise ToolError("each change needs a string 'ref' and a 'value'")
-        try:
-            out = what_if(entries, changes, goals, **bounded(max_depth, max_states))
-        except (KeyError, WorldError) as exc:
-            raise ToolError(str(exc)) from exc
+        out = search(what_if, entries, changes, goals, **bounded(max_depth, max_states))
         return {"world": handle, **out}
 
     @server.tool(description=(
@@ -248,11 +267,8 @@ def create_server(store: Store | None = None) -> MCPServer:
         handle, _, built = open_world(world)
         if not 1 <= horizon <= 30 or not 1 <= max_branches <= 200_000:
             raise ToolError("horizon must be 1..30 and max_branches 1..200,000")
-        try:
-            out = simulate_summary(built, horizon=horizon, concurrent=concurrent,
-                                   without_actors=without_actors or [], max_branches=max_branches, goals=goals)
-        except (KeyError, WorldError) as exc:
-            raise ToolError(str(exc)) from exc
+        out = search(simulate_summary, built, horizon=horizon, concurrent=concurrent,
+                     without_actors=without_actors or [], max_branches=max_branches, goals=goals)
         return {"world": handle, **out}
 
     @server.tool(description=(
@@ -270,8 +286,13 @@ def create_server(store: Store | None = None) -> MCPServer:
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="abacist-mcp", description="Run Abacist as an MCP server over stdio.")
     parser.add_argument("--root", help="directory holding world files (default: $ABACIST_HOME or ~/.abacist/worlds)")
+    parser.add_argument("--task-after", type=float, default=2.0, metavar="SECONDS",
+                        help="hand a search back as an MCP task after this long, if the client supports tasks "
+                             "(default: 2)")
     args = parser.parse_args(argv)
-    create_server(Store(args.root)).run("stdio")
+    if args.task_after < 0:
+        parser.error("--task-after must not be negative")
+    create_server(Store(args.root), task_after=args.task_after).run("stdio")
 
 
 if __name__ == "__main__":
