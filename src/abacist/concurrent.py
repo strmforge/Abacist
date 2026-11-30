@@ -31,6 +31,7 @@ from .core import (
     _canonical_json_default,
     _checkpoint,
     _path_invariant_status,
+    _ref_location,
     check,
     enumerate_actions,
     propagate,
@@ -38,26 +39,22 @@ from .core import (
 )
 
 
-def _norm(ref: str) -> str:
-    return ref[4:] if ref.startswith("var.") else ref
-
-
 def _reads(action: Action) -> set[str]:
     refs = set()
     for p in action.preconditions:
-        refs.add(_norm(p.ref))
+        refs.add(_ref_location(p.ref))
         if p.op.endswith("_ref"):
-            refs.add(_norm(str(p.value)))
+            refs.add(_ref_location(str(p.value)))
     for e in action.effects:
         if e.op in ("set_ref", "add_ref", "max_ref"):
-            refs.add(_norm(str(e.value)))
+            refs.add(_ref_location(str(e.value)))
     return refs
 
 
 def _writes(action: Action) -> dict[str, list[tuple[str, Any]]]:
     out: dict[str, list[tuple[str, Any]]] = {}
     for e in action.effects:
-        out.setdefault(_norm(e.ref), []).append((e.op, e.value))
+        out.setdefault(_ref_location(e.ref, write=True), []).append((e.op, e.value))
     return out
 
 

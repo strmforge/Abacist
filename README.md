@@ -82,6 +82,17 @@ the simulator and `check_constraints` all start from that same state. If a settl
 replaces a recorded value, the answer lists it under `startOverwrites`; if a field's value
 depends on the order in which settling rules run, under `startWriteConflicts`.
 
+Rules that fire in the same round are applied in rule-id order, and a field whose value
+would differ under some other order is reported as a write conflict: the answer then depends
+only on rule ids, so fix the rules. Every order is covered, not a sample: rules that share no
+field cannot affect each other and are checked apart, partial orders that leave the same values
+are explored once, and pure additions (or pure maxima) of 4-decimal amounts from sources the
+group does not change are known to give the same result in any order. If a group is too large
+to check within the budget, its fields are still reported, with `"orderVerified": false`.
+Values are compared as JSON values: `true` and `1` differ, `2` and `2.0` do not. `ask_reachable`
+prefers a plan none of whose steps leads to such a conflict and otherwise lists them under
+`planWriteConflicts`; when no plan is found but the search met conflicts, it says so.
+
 Facts that rules read and that can affect the plan, the goal or a hard constraint count
 toward the basis whether or not the rule fired, and a recorded fact counts even when some
 rule could overwrite it. A field nobody recorded is flagged when a rule tests it, unless

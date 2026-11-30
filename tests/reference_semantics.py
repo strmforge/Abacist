@@ -1,41 +1,148 @@
 """A deliberately simple, slow reference for the semantics the engine claims.
 
-Only the atoms are borrowed from the engine (evaluating one predicate, applying one effect,
-binding placeholders). Everything composed is written again here, exhaustively and without
-shortcuts, so that the fast entry points can be checked against it on many small worlds:
+Only atoms are borrowed from the engine: evaluating one predicate, applying one effect to a
+state, binding placeholders, a state's signature. Everything composed is written again here,
+exhaustively and without shortcuts, and is checked against the fast entry points on many small
+worlds. The definitions:
 
-- a hop fires every (relation, rule) binding not yet fired whose conditions hold at the start of
-  the hop, applied in (relation id, rule id) order; a reference is in conflict when some other
-  order of the hop's firings leaves it with a different value (all orders are tried);
-- step 0 applies only the rules marked settle=True; every step applies one action, then all
-  rules; rules stop when a hop changes nothing (at most `max_hops` hops);
-- a goal is reachable within `depth` when some sequence of legal actions (a precondition that
-  cannot be evaluated is not met; a non-repeatable action is used at most once) meets the goal
-  after some prefix, no hard constraint with scope "final" is violated at that point, and no
-  hard constraint with scope "path" is violated in any state on the way, step 0 included.
-  Constraints that cannot be evaluated do not disqualify a path.
+Fields. `entity.<id>.<attr>` and `rel.<id>.<attr>` (with `active` and `weight`) are attributes;
+`clock.<x>` read is the clock; anything else is a variable: `var.<name>` names the variable
+<name> (one prefix removed: `var.rel.a.b` is the variable "rel.a.b"), a bare name names itself.
+A write to `clock.<x>` writes the variable "clock.<x>". Two values are the same when they are the
+same JSON value: `true` and `1` differ, `2` and `2.0` do not.
+
+Hops. A hop fires every (relation, rule) binding not yet fired whose conditions hold at the
+start of the hop, applied in (relation id, rule id) order. A field written in the hop is in
+conflict when some other order of the hop's firings leaves it with a different value; all
+orders are tried. In an order, a firing that raises when applied, or that reads a field left
+undefined earlier in that order, is skipped and leaves its fields undefined; a later firing that
+sets such a field without reading it defines it again. An undefined field differs from every
+value. (In the order actually used nothing may fail: the engine raises there, and so does this.)
+Rules stop when a hop changes nothing, after at most `MAX_HOPS` hops.
+
+Steps. Step 0 applies only the rules marked settle=True. Every step advances the clock by one,
+applies one action (or none: an idle step), then all rules.
+
+Reachability within `depth`: some sequence of legal steps (an action is legal when all its
+preconditions are true; a non-repeatable action is used at most once; an idle step is allowed
+"always", "when_stuck" (only when no action is legal) or "never") meets the goal after some
+prefix, no hard constraint of scope "final" is false there, and no hard constraint of scope
+"path" is false in any state on the way, step 0 included.
+
+Concurrent reachability within `ticks`: in each tick every actor takes at most one legal action,
+at least one acts, and no two chosen actions interfere: one writes a field the other reads (a
+precondition's field, a *_ref predicate's or effect's source), or both write a field with write
+sequences that differ and are not all `add`. Chosen actions apply in (actor, id) order, then all
+rules.
+
+Verdict of one run (a hypothesis world and an action path), three-valued: "excluded" when a hard
+path constraint is false in a state strictly before the first state whose values depend on rule
+order (a conflict at step 0 or in the rules after any step), or, with no such state at all, when
+a final hard constraint is false at the end; "pending" when there is such a state, or some hard
+constraint cannot be evaluated; "proven" otherwise.
 """
 from __future__ import annotations
 
 import itertools
 from typing import Any
 
-from abacist.core import Constraint, StateEffect, WorldState, _bind_effect, _bind_predicate, _resolve_ref
+from abacist.core import Constraint, WorldState, _bind_effect, _bind_predicate
+
+MAX_HOPS = 4
+Field = tuple[str, ...]
 
 
-def _key(ref: str) -> str:
-    return ref[4:] if ref.startswith("var.") else ref
+# ------------------------------------------------------------------ fields and values
+def location(ref: str, write: bool = False) -> Field:
+    if ref.startswith("entity."):
+        _, eid, attr = ref.split(".", 2)
+        return ("entity", eid, attr)
+    if ref.startswith("rel."):
+        _, rid, attr = ref.split(".", 2)
+        return ("rel", rid, attr)
+    if ref.startswith("clock.") and not write:
+        return ("clock", ref[len("clock."):])
+    return ("var", ref[len("var."):] if ref.startswith("var.") else ref)
 
 
-def _value(state: WorldState, ref: str) -> Any:
-    return _resolve_ref(state, ref)
+def read(state: WorldState, loc: Field) -> tuple[bool, Any]:
+    kind = loc[0]
+    if kind == "var":
+        return loc[1] in state.vars, state.vars.get(loc[1])
+    if kind == "entity":
+        ent = state.entities.get(loc[1])
+        return (ent is not None and loc[2] in ent.attrs), (ent.attrs.get(loc[2]) if ent else None)
+    if kind == "rel":
+        rel = state.relations.get(loc[1])
+        if rel is None:
+            return False, None
+        if loc[2] == "active":
+            return True, rel.active
+        if loc[2] == "weight":
+            return True, rel.weight
+        return loc[2] in rel.attrs, rel.attrs.get(loc[2])
+    if loc[1] == "tick":
+        return True, state.clock.tick
+    if loc[1] in state.clock.cycles:
+        return True, state.clock.tick % state.clock.cycles[loc[1]]
+    return False, None
 
 
-def propagate(state: WorldState, rules: list[Any], max_hops: int = 4) -> tuple[WorldState, list[set[str]]]:
-    """Returns the state after propagation and, per hop, the references in conflict."""
+def same(a: Any, b: Any) -> bool:
+    """Same JSON value."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return type(a) is type(b) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    return type(a) is type(b) and a == b
+
+
+def same_field(x: tuple[bool, Any], y: tuple[bool, Any]) -> bool:
+    return x[0] == y[0] and (not x[0] or same(x[1], y[1]))
+
+
+def firing_fields(effects: list[Any]) -> tuple[set[Field], set[Field]]:
+    writes: set[Field] = set()
+    reads: set[Field] = set()
+    for e in effects:
+        target = location(e.ref, write=True)
+        writes.add(target)
+        if e.op in ("add", "add_ref", "max_ref"):
+            reads.add(target)
+        if e.op in ("set_ref", "add_ref", "max_ref"):
+            reads.add(location(str(e.value)))
+    return writes, reads
+
+
+# ------------------------------------------------------------------ rules
+def _run(pre: WorldState, firings: list[tuple[Any, list[Any], set[Field], set[Field]]],
+         order: Any) -> tuple[WorldState, set[Field]]:
+    st, undefined = pre.clone(), set()
+    for i in order:
+        _, effs, writes, reads = firings[i]
+        if reads & undefined:
+            undefined |= writes
+            continue
+        trial = st.clone()
+        try:
+            for e in effs:
+                e.apply(trial)
+        except Exception:  # noqa: BLE001 - this order cannot apply the firing
+            undefined |= writes
+            continue
+        st, undefined = trial, undefined - writes
+    return st, undefined
+
+
+def propagate(state: WorldState, rules: list[Any], max_hops: int = MAX_HOPS) -> tuple[WorldState, list[set[Field]]]:
+    """The state after the rules and, per hop, the fields in conflict."""
     cur = state.clone()
     fired: set[tuple[str, str]] = set()
-    conflicts: list[set[str]] = []
+    conflicts: list[set[Field]] = []
     for _ in range(max_hops):
         firings = []
         for rel in sorted(cur.relations.values(), key=lambda r: r.id):
@@ -47,34 +154,25 @@ def propagate(state: WorldState, rules: list[Any], max_hops: int = 4) -> tuple[W
                 preds = [_bind_predicate(p, rel.source, rel.target, rel.id)
                          for p in rule.source_conditions + rule.target_conditions + rule.relation_conditions]
                 if all(p.holds(cur) for p in preds):
-                    firings.append(((rule.id, rel.id),
-                                    [_bind_effect(e, rel.source, rel.target, rel.id) for e in rule.effects]))
+                    effs = [_bind_effect(e, rel.source, rel.target, rel.id) for e in rule.effects]
+                    firings.append(((rule.id, rel.id), effs, *firing_fields(effs)))
         if not firings:
             break
         pre = cur.clone()
-        written = {_key(e.ref) for _, effs in firings for e in effs}
-        results = []
+        actual, undefined = _run(pre, firings, range(len(firings)))
+        if undefined:
+            raise RuntimeError("a firing cannot be applied in the order used")
+        written = set().union(*(f[2] for f in firings))
+        hop_conflicts: set[Field] = set()
         for order in itertools.permutations(range(len(firings))):
-            st = pre.clone()
-            try:
-                for i in order:
-                    for e in firings[i][1]:
-                        e.apply(st)
-                results.append(st)
-            except Exception:  # noqa: BLE001
-                results.append(None)
-        actual = results[0]                    # permutations() starts with the identity order
-        assert actual is not None
-        hop_conflicts = set()
-        for other in results[1:]:
-            for ref in written:
-                if other is None or _value(other, ref) != _value(actual, ref):
-                    hop_conflicts.add(ref)
+            st, undefined = _run(pre, firings, order)
+            for loc in written:
+                if loc in undefined or not same_field(read(st, loc), read(actual, loc)):
+                    hop_conflicts.add(loc)
         conflicts.append(hop_conflicts)
-        fired |= {f for f, _ in firings}
-        # The hop counts as a change when any firing changed the state as it was applied.
+        fired |= {f[0] for f in firings}
         changed, st = False, pre.clone()
-        for _, effs in firings:
+        for _, effs, _, _ in firings:
             before = st.canonical_signature()
             for e in effs:
                 e.apply(st)
@@ -85,83 +183,210 @@ def propagate(state: WorldState, rules: list[Any], max_hops: int = 4) -> tuple[W
     return cur, conflicts
 
 
-def settle(state: WorldState, rules: list[Any]) -> tuple[WorldState, set[str]]:
+def settle(state: WorldState, rules: list[Any]) -> tuple[WorldState, set[Field]]:
     final, conflicts = propagate(state, [r for r in rules if r.settle])
     return final, set().union(*conflicts) if conflicts else set()
 
 
-class _Idle:
-    effects: list[Any] = []
-
-
-_IDLE = _Idle()
-
-
-def step(state: WorldState, action: Any, rules: list[Any]) -> WorldState:
+def step(state: WorldState, effects: list[Any], rules: list[Any]) -> tuple[WorldState, bool]:
+    """One step; returns the new state and whether its rules had a conflict."""
     nxt = state.clone()
     nxt.clock.advance(1)
-    for e in action.effects:
+    for e in effects:
         e.apply(nxt)
-    return propagate(nxt, rules)[0]
+    final, conflicts = propagate(nxt, rules)
+    return final, any(conflicts)
 
 
-def _violated(state: WorldState, constraints: list[Constraint], scope: str) -> bool:
+# ------------------------------------------------------------------ constraints
+def verdict(state: WorldState, constraints: list[Constraint], scope: str) -> str:
+    """"false" if a hard constraint of this scope is false, else "unknown" if one cannot be
+    evaluated, else "true"."""
+    out = "true"
     for c in constraints:
         if c.severity != "hard" or getattr(c, "scope", "final") != scope:
             continue
-        if any(p.evaluate(state) == "false" for p in c.conditions):
-            return True
-    return False
+        vals = [p.evaluate(state) for p in c.conditions]
+        if "false" in vals:
+            return "false"
+        if "unknown" in vals:
+            out = "unknown"
+    return out
 
 
+def _legal(state: WorldState, actions: list[Any], used: frozenset[str]) -> list[Any]:
+    return [a for a in actions if (a.repeatable or a.id not in used) and all(p.holds(state) for p in a.preconditions)]
+
+
+# ------------------------------------------------------------------ reachability
 def reachable(state: WorldState, goal: Any, actions: list[Any], rules: list[Any], constraints: list[Constraint],
-              depth: int) -> tuple[int | None, set[tuple[str, ...]]]:
-    """Earliest number of steps at which the goal is reached acceptably, and the paths of that length."""
-    start, _ = settle(state, rules)
-    if _violated(start, constraints, "path"):
-        return None, set()
+              depth: int, idle: str = "never") -> tuple[int | None, set[tuple[str | None, ...]], bool]:
+    """Earliest number of steps at which the goal is met acceptably, the paths of that length, and
+    whether any explored state (step 0 included) depended on rule order."""
+    start, start_conflicts = settle(state, rules)
+    order_dependent = bool(start_conflicts)
+    if verdict(start, constraints, "path") == "false":
+        return None, set(), order_dependent
     frontier = [((), start, frozenset())]
     for length in range(depth + 1):
         hits = {path for path, st, _ in frontier
-                if goal.is_satisfied(st) and not _violated(st, constraints, "final")}
+                if goal.is_satisfied(st) and verdict(st, constraints, "final") != "false"}
         if hits:
-            return length, hits
+            return length, hits, order_dependent
         if length == depth:
             break
         nxt = []
         for path, st, used in frontier:
-            if goal.is_satisfied(st) and not _violated(st, constraints, "final"):
-                continue
-            for a in actions:
-                if (not a.repeatable and a.id in used) or not all(p.holds(st) for p in a.preconditions):
+            legal = _legal(st, actions, used)
+            moves: list[Any] = list(legal)
+            if idle == "always" or (idle == "when_stuck" and not legal):
+                moves.append(None)
+            for a in moves:
+                st2, conflicted = step(st, a.effects if a is not None else [], rules)
+                order_dependent = order_dependent or conflicted
+                if verdict(st2, constraints, "path") == "false":
                     continue
-                st2 = step(st, a, rules)
-                if _violated(st2, constraints, "path"):
-                    continue
-                nxt.append((path + (a.id,), st2, used | {a.id}))
+                nxt.append((path + ((a.id if a is not None else None),), st2,
+                            used | ({a.id} if a is not None else set())))
         frontier = nxt
-    return None, set()
+    return None, set(), order_dependent
 
 
-def path_is_acceptable(state: WorldState, path: list[str], actions: list[Any], rules: list[Any],
-                       constraints: list[Constraint]) -> bool:
-    """Does this exact action path run, never break a path invariant (step 0 included), and end
-    without a violated final hard constraint?"""
+def all_paths(state: WorldState, actions: list[Any], rules: list[Any], horizon: int,
+              idle: str = "when_stuck") -> set[tuple[str | None, ...]]:
+    """Every legal step sequence of exactly `horizon` steps (as a simulator enumerates them)."""
+    start, _ = settle(state, rules)
+    frontier = [((), start, frozenset())]
+    for _ in range(horizon):
+        nxt = []
+        for path, st, used in frontier:
+            legal = _legal(st, actions, used)
+            moves: list[Any] = list(legal)
+            if idle == "always" or (idle == "when_stuck" and not legal):
+                moves.append(None)
+            for a in moves:
+                st2, _ = step(st, a.effects if a is not None else [], rules)
+                nxt.append((path + ((a.id if a is not None else None),), st2,
+                            used | ({a.id} if a is not None else set())))
+        frontier = nxt
+    return {p for p, _, _ in frontier}
+
+
+def replay(state: WorldState, path: list[str | None], actions: list[Any], rules: list[Any]
+           ) -> tuple[list[WorldState], list[int]] | None:
+    """The states along `path` (step 0 first) and the depths of the states that depended on rule
+    order (0 for step 0); None if the path is not legal."""
     by_id = {a.id: a for a in actions}
-    st, _ = settle(state, rules)
-    if _violated(st, constraints, "path"):
-        return False
-    for aid in path:
-        if aid is None:                        # a step in which nobody acts: time passes, rules fire
-            st = step(st, _IDLE, rules)
+    st, conf = settle(state, rules)
+    states, conflict_depths, used = [st], ([0] if conf else []), set()
+    for k, aid in enumerate(path, start=1):
+        if aid is None:
+            effects = []
         else:
             a = by_id[aid]
-            if not all(p.holds(st) for p in a.preconditions):
-                return False
-            st = step(st, a, rules)
-        if _violated(st, constraints, "path"):
-            return False
-    return not _violated(st, constraints, "final")
+            if (not a.repeatable and a.id in used) or not all(p.holds(st) for p in a.preconditions):
+                return None
+            used.add(a.id)
+            effects = a.effects
+        st, conflicted = step(st, effects, rules)
+        if conflicted:
+            conflict_depths.append(k)
+        states.append(st)
+    return states, conflict_depths
 
 
-__all__ = ["propagate", "settle", "step", "reachable", "path_is_acceptable", "StateEffect"]
+def path_is_acceptable(state: WorldState, path: list[str | None], actions: list[Any], rules: list[Any],
+                       constraints: list[Constraint]) -> bool:
+    """Is this exact path legal, never breaking a path constraint (step 0 included), and ending
+    without a false final hard constraint?"""
+    run = replay(state, path, actions, rules)
+    if run is None:
+        return False
+    states, _ = run
+    if any(verdict(st, constraints, "path") == "false" for st in states):
+        return False
+    return verdict(states[-1], constraints, "final") != "false"
+
+
+def run_verdict(state: WorldState, path: list[str | None], actions: list[Any], rules: list[Any],
+                constraints: list[Constraint]) -> str:
+    """"proven", "pending" or "excluded" (see the module docstring); "illegal" for a path that
+    cannot be taken."""
+    run = replay(state, path, actions, rules)
+    if run is None:
+        return "illegal"
+    states, conflict_depths = run
+    first_conflict = conflict_depths[0] if conflict_depths else None
+    unknown = False
+    for depth, st in enumerate(states):
+        v = verdict(st, constraints, "path")
+        if v == "false":
+            return "excluded" if first_conflict is None or depth < first_conflict else "pending"
+        unknown = unknown or v == "unknown"
+    if first_conflict is not None:
+        return "pending"
+    final = verdict(states[-1], constraints, "final")
+    if final == "false":
+        return "excluded"
+    return "pending" if unknown or final == "unknown" else "proven"
+
+
+# ------------------------------------------------------------------ several actors per tick
+def _reads_of(action: Any) -> set[Field]:
+    refs = set()
+    for p in action.preconditions:
+        refs.add(location(p.ref))
+        if p.op.endswith("_ref"):
+            refs.add(location(str(p.value)))
+    for e in action.effects:
+        if e.op in ("set_ref", "add_ref", "max_ref"):
+            refs.add(location(str(e.value)))
+    return refs
+
+
+def _writes_of(action: Any) -> dict[Field, list[tuple[str, Any]]]:
+    out: dict[Field, list[tuple[str, Any]]] = {}
+    for e in action.effects:
+        out.setdefault(location(e.ref, write=True), []).append((e.op, e.value))
+    return out
+
+
+def interfere(a: Any, b: Any) -> bool:
+    wa, wb = _writes_of(a), _writes_of(b)
+    for loc in set(wa) & set(wb):
+        if not all(op == "add" for op, _ in wa[loc] + wb[loc]) and wa[loc] != wb[loc]:
+            return True
+    return bool(set(wa) & _reads_of(b) or set(wb) & _reads_of(a))
+
+
+def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules: list[Any],
+                         constraints: list[Constraint], ticks: int) -> int | None:
+    start, _ = settle(state, rules)
+    if verdict(start, constraints, "path") == "false":
+        return None
+    frontier = [(start, frozenset())]
+    for t in range(ticks + 1):
+        if any(goal.is_satisfied(st) and verdict(st, constraints, "final") != "false" for st, _ in frontier):
+            return t
+        if t == ticks:
+            break
+        nxt = []
+        for st, used in frontier:
+            by_actor: dict[str, list[Any]] = {}
+            for a in _legal(st, actions, used):
+                by_actor.setdefault(a.actor, []).append(a)
+            for combo in itertools.product(*([None] + by_actor[k] for k in sorted(by_actor))):
+                chosen = [a for a in combo if a is not None]
+                if not chosen or any(interfere(x, y) for x, y in itertools.combinations(chosen, 2)):
+                    continue
+                effects = [e for a in sorted(chosen, key=lambda a: (a.actor, a.id)) for e in a.effects]
+                st2, _ = step(st, effects, rules)
+                if verdict(st2, constraints, "path") == "false":
+                    continue
+                nxt.append((st2, used | {a.id for a in chosen}))
+        frontier = nxt
+    return None
+
+
+__all__ = ["location", "read", "same", "propagate", "settle", "step", "verdict", "reachable", "all_paths",
+           "replay", "path_is_acceptable", "run_verdict", "interfere", "reachable_concurrent"]

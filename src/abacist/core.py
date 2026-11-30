@@ -136,56 +136,117 @@ def _resolve_ref(state: "WorldState", ref: str) -> tuple[bool, Any]:
     return True, state.vars[key]
 
 
-def _write_ref(state: "WorldState", ref: str, op: str, value: Any) -> None:
-    """Apply `set`, `add`, `add_ref`, `set_ref`, or `max_ref` effect to a universal dotted reference."""
-    def _calc(cur: Any) -> Any:
-        if op == "set":
-            return copy.deepcopy(value)
-        if op == "add":
-            base = 0.0 if cur is None else float(cur)
-            return round(base + float(value), 4)
+_RESERVED_PREFIXES = ("entity.", "rel.", "clock.", "var.")
+
+
+def _ref_location(ref: str, *, write: bool = False) -> str:
+    """The field a reference names, spelled so that `_resolve_ref` reads it back from that field.
+
+    `var.x` and `x` are the same variable; `var.rel.a.b` is a variable called "rel.a.b", not an
+    attribute of relation a. A write to `clock.<name>` lands in a variable of that name (only time
+    moves the clock), while a read of `clock.<name>` reads the clock.
+    """
+    if ref.startswith(("entity.", "rel.")) or (ref.startswith("clock.") and not write):
+        return ref
+    name = ref[4:] if ref.startswith("var.") else ref
+    return "var." + name if name.startswith(_RESERVED_PREFIXES) else name
+
+
+def _json_number_form(value: Any) -> Any:
+    """`value` with every number in one form, so that `2` and `2.0` (one JSON number) compare equal
+    while `true` and `1` (a boolean and a number) do not."""
+    if isinstance(value, bool) or value is None or isinstance(value, str):
+        return value
+    if isinstance(value, float) and value.is_integer() and abs(value) < 2 ** 53:
+        return int(value)
+    if isinstance(value, (list, tuple)):
+        return [_json_number_form(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _json_number_form(v) for k, v in value.items()}
+    return value
+
+
+def _value_key(found: tuple[bool, Any]) -> str:
+    """A field's value as JSON means it: `true` and `1` differ, `2` and `2.0` are one number;
+    a missing field differs from every value."""
+    ok, value = found
+    if not ok:
+        return "<missing>"
+    return json.dumps(_json_number_form(value), sort_keys=True, ensure_ascii=False,
+                      default=_canonical_json_default)
+
+
+def _effect_result(op: str, value: Any, cur: Any, read: Callable[[str], tuple[bool, Any]]) -> Any:
+    """The value an effect leaves in its field, from the field's current value (None if unset)
+    and `read` for the source of a *_ref effect."""
+    if op == "set":
+        return copy.deepcopy(value)
+    if op == "add":
+        base = 0.0 if cur is None else float(cur)
+        return round(base + float(value), 4)
+    if op in ("set_ref", "add_ref", "max_ref"):
+        ok, other = read(str(value))
+        if not ok:
+            raise KeyError(f"Unknown source ref for {op}: {value!r}")
         if op == "set_ref":
-            ok, other = _resolve_ref(state, str(value))
-            if not ok:
-                raise KeyError(f"Unknown source ref for set_ref: {value!r}")
             return copy.deepcopy(other)
         if op == "add_ref":
-            ok, other = _resolve_ref(state, str(value))
-            if not ok:
-                raise KeyError(f"Unknown source ref for add_ref: {value!r}")
             base = 0.0 if cur is None else float(cur)
             return round(base + float(other), 4)
-        if op == "max_ref":
-            ok, other = _resolve_ref(state, str(value))
-            if not ok:
-                raise KeyError(f"Unknown source ref for max_ref: {value!r}")
-            base = float(other) if cur is None else float(cur)
-            return round(max(base, float(other)), 4)
-        raise ValueError(f"Unsupported op: {op!r}")
+        base = float(other) if cur is None else float(cur)
+        return round(max(base, float(other)), 4)
+    raise ValueError(f"Unsupported op: {op!r}")
 
+
+def _field_now(state: "WorldState", ref: str) -> Any:
+    """Current value of the field a write to `ref` changes (None if unset); raises for an unknown
+    entity or relation, as the write would."""
     if ref.startswith("entity."):
         _, eid, attr = ref.split(".", 2)
         if eid not in state.entities:
             raise KeyError(f"Unknown entity id: {eid!r}")
-        cur = state.entities[eid].attrs.get(attr)
-        state.entities[eid].attrs[attr] = _calc(cur)
-        return
-
+        return state.entities[eid].attrs.get(attr)
     if ref.startswith("rel."):
         _, rid, attr = ref.split(".", 2)
         if rid not in state.relations:
             raise KeyError(f"Unknown relation id: {rid!r}")
         rel = state.relations[rid]
         if attr == "active":
-            rel.active = bool(_calc(rel.active))
-        elif attr == "weight":
-            rel.weight = float(_calc(rel.weight))
-        else:
-            rel.attrs[attr] = _calc(rel.attrs.get(attr))
-        return
+            return rel.active
+        if attr == "weight":
+            return rel.weight
+        return rel.attrs.get(attr)
+    return state.vars.get(ref[4:] if ref.startswith("var.") else ref)
 
-    key = ref[4:] if ref.startswith("var.") else ref
-    state.vars[key] = _calc(state.vars.get(key))
+
+def _stored(ref: str, new: Any) -> Any:
+    """`rel.<id>.active` holds a bool and `rel.<id>.weight` a float; other fields hold the value."""
+    if ref.startswith("rel."):
+        attr = ref.split(".", 2)[2]
+        if attr == "active":
+            return bool(new)
+        if attr == "weight":
+            return float(new)
+    return new
+
+
+def _write_ref(state: "WorldState", ref: str, op: str, value: Any) -> None:
+    """Apply `set`, `add`, `add_ref`, `set_ref`, or `max_ref` effect to a universal dotted reference."""
+    new = _stored(ref, _effect_result(op, value, _field_now(state, ref), lambda r: _resolve_ref(state, r)))
+    if ref.startswith("entity."):
+        _, eid, attr = ref.split(".", 2)
+        state.entities[eid].attrs[attr] = new
+    elif ref.startswith("rel."):
+        _, rid, attr = ref.split(".", 2)
+        rel = state.relations[rid]
+        if attr == "active":
+            rel.active = new
+        elif attr == "weight":
+            rel.weight = new
+        else:
+            rel.attrs[attr] = new
+    else:
+        state.vars[ref[4:] if ref.startswith("var.") else ref] = new
 
 
 @dataclass(frozen=True)
@@ -507,65 +568,134 @@ def check(state: WorldState, constraints: list[Constraint]) -> dict[str, Any]:
 
 
 def _effect_refs(effects: list["StateEffect"]) -> tuple[set[str], set[str]]:
-    """References one firing writes, and references its effects read (a *_ref source, or the
-    target itself for add / add_ref / max_ref)."""
-    def key(ref: str) -> str:            # "var.x" and "x" name the same variable
-        return ref[4:] if ref.startswith("var.") else ref
-
+    """Fields one firing writes, and fields its effects read (a *_ref source, or the target itself
+    for add / add_ref / max_ref), as `_ref_location` spells them."""
     writes: set[str] = set()
     reads: set[str] = set()
     for e in effects:
-        writes.add(key(e.ref))
+        target = _ref_location(e.ref, write=True)
+        writes.add(target)
         if e.op in ("add", "add_ref", "max_ref"):
-            reads.add(key(e.ref))
+            reads.add(target)
         if e.op in ("set_ref", "add_ref", "max_ref"):
-            reads.add(key(str(e.value)))
+            reads.add(_ref_location(str(e.value)))
     return writes, reads
 
 
-# Hops with at most this many firings are checked in every order (5! = 120 replays).
-_EXACT_ORDER_LIMIT = 5
+def _apply_through(pre: "WorldState", overlay: dict[str, Any], effects: list["StateEffect"]) -> dict[str, Any]:
+    """Apply one firing to `pre` as changed by `overlay` ({field: value written}); returns the new
+    overlay, or raises where applying the firing to that state would raise."""
+    ov = dict(overlay)
+
+    def read(ref: str) -> tuple[bool, Any]:
+        loc = _ref_location(ref)
+        return (True, ov[loc]) if loc in ov else _resolve_ref(pre, ref)
+
+    for e in effects:
+        target = _ref_location(e.ref, write=True)
+        cur = ov[target] if target in ov else _field_now(pre, e.ref)
+        ov[target] = _stored(e.ref, _effect_result(e.op, e.value, cur, read))
+    return ov
+
+
+def _firings_interact(hop_effects: list[tuple[Any, Any, list["StateEffect"]]]) -> bool:
+    """Does any firing of the hop write a field another one writes or reads?"""
+    touched = [_effect_refs(effs) for _, _, effs in hop_effects]
+    for i, (wi, ri) in enumerate(touched):
+        for wj, rj in touched[i + 1:]:
+            if wi & (wj | rj) or wj & ri:
+                return True
+    return False
+
+
+def _exact_4dp(value: Any) -> bool:
+    """Is `value` a number that is exactly the double nearest some 4-decimal number, of modest size?"""
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(f) and abs(f) < 1e8 and round(f, 4) == f
+
+
+def _accumulation_commutes(pre: "WorldState", groups_effects: list[list["StateEffect"]]) -> bool:
+    """True when the firings provably give the same values in every order.
+
+    That holds when every field they write receives only additions (add, add_ref) or only maxima
+    (max_ref), no firing reads a field one of them writes (other than the field it accumulates
+    into), and every start value and every amount is a 4-decimal number of modest size. Each step
+    is `round(v + a, 4)` (or `round(max(v, a), 4)`): with v and a the doubles nearest 4-decimal
+    numbers m and n, v + a is within a few units in the last place of m + n, far less than half of
+    0.0001, so the rounding returns the double nearest m + n whatever came before; the result is
+    the double nearest the exact sum (or the maximum), in any order. Anything else is left to the
+    order-by-order check.
+    """
+    kind_of: dict[str, str] = {}
+    target_ref: dict[str, str] = {}
+    totals: dict[str, float] = {}
+    for effs in groups_effects:
+        for e in effs:
+            if e.op in ("add", "add_ref"):
+                kind = "add"
+            elif e.op == "max_ref":
+                kind = "max"
+            else:
+                return False
+            loc = _ref_location(e.ref, write=True)
+            if loc.startswith("rel.") and loc.endswith(".active"):
+                return False                     # stored as a bool: not an accumulation
+            if kind_of.setdefault(loc, kind) != kind:
+                return False
+            target_ref.setdefault(loc, e.ref)
+    for effs in groups_effects:
+        for e in effs:
+            if e.op == "add":
+                amount = e.value
+            else:
+                if _ref_location(str(e.value)) in kind_of:
+                    return False
+                ok, amount = _resolve_ref(pre, str(e.value))
+                if not ok:
+                    return False
+            if not _exact_4dp(amount):
+                return False
+            loc = _ref_location(e.ref, write=True)
+            totals[loc] = totals.get(loc, 0.0) + abs(float(amount))
+    for loc, ref in target_ref.items():
+        try:
+            cur = _field_now(pre, ref)
+        except (KeyError, ValueError):
+            return False
+        if cur is not None and not _exact_4dp(cur):
+            return False
+        if abs(float(cur or 0.0)) + totals.get(loc, 0.0) >= 1e8:
+            return False
+    return True
+
+
+# Firing applications allowed for checking the orders of one group of interacting firings.
+_ORDER_CHECK_BUDGET = 20_000
 
 
 def _order_dependent_refs(pre: "WorldState", hop_effects: list[tuple[Any, Any, list["StateEffect"]]],
-                          actual: "WorldState") -> dict[str, set[int]]:
-    """References whose value after one hop depends on the order of the hop's firings.
+                          actual: "WorldState") -> tuple[dict[str, set[int]], set[str]]:
+    """Fields whose value after one hop depends on the order in which the hop's firings run.
 
-    Firings that share no reference commute, so the hop is split into groups of firings
-    connected by shared references (one writes what another writes or reads), and only orders
-    within a group are tried, the rest of the hop staying as it was: every order for a group of
-    up to `_EXACT_ORDER_LIMIT` firings; for a larger group, each swap of two interacting
-    firings and the group reversed. A difference that a later firing overwrites anyway is
-    therefore not reported. Sums of stable values commute and are not
-    reported; a sum or maximum over a source another firing changes in the same hop is. Returns
-    {reference key: indexes of the firings involved}.
+    Firings that share no field commute, so the hop splits into groups of firings connected by
+    shared fields (one writes a field another writes or reads); each group is checked on its own,
+    since no other firing reads or writes its fields. Within a group every order is covered: orders
+    are grown one firing at a time, and two partial orders that applied the same firings and left
+    the same values are continued once. An order in which a firing cannot be applied (it reads a
+    field not set yet, say) leaves that firing's fields undefined, and the fields of any later
+    firing that reads them; an undefined field differs from its actual value. Values are compared
+    as `_value_key` prints them. A group that only accumulates is settled by the exact argument
+    in `_accumulation_commutes` instead. A group that would need more than
+    `_ORDER_CHECK_BUDGET` firing applications is not assumed safe: all its fields are reported,
+    as unverified.
+
+    Returns ({field: indexes of the firings involved}, {fields reported as unverified}).
     """
-    def run(order: list[int]) -> "WorldState | None":
-        st = pre.clone()
-        try:
-            for i in order:
-                for eff in hop_effects[i][2]:
-                    eff.apply(st)
-        except Exception:  # noqa: BLE001 - an order that cannot even be applied differs
-            return None
-        return st
-
-    def differing(a: "WorldState | None", b: "WorldState | None", refs: set[str]) -> set[str]:
-        if a is None or b is None:
-            return set(refs)
-        return {r for r in refs if _resolve_ref(a, r) != _resolve_ref(b, r)}
-
     touched = [_effect_refs(effs) for _, _, effs in hop_effects]
-    out: dict[str, set[int]] = {}
     n = len(hop_effects)
-
-    def interact(i: int, j: int) -> bool:
-        wi, ri = touched[i]
-        wj, rj = touched[j]
-        return bool(wi & (wj | rj) or wj & ri)
-
-    # Firings that share no reference commute, so only orders within each group of firings
-    # connected by shared references can matter; the others keep their actual positions.
     group_of = list(range(n))
 
     def find(i: int) -> int:
@@ -575,12 +705,17 @@ def _order_dependent_refs(pre: "WorldState", hop_effects: list[tuple[Any, Any, l
         return i
 
     for i in range(n):
+        wi, ri = touched[i]
         for j in range(i + 1, n):
-            if interact(i, j):
+            wj, rj = touched[j]
+            if wi & (wj | rj) or wj & ri:
                 group_of[find(i)] = find(j)
     groups: dict[int, list[int]] = {}
     for i in range(n):
         groups.setdefault(find(i), []).append(i)
+
+    out: dict[str, set[int]] = {}
+    unverified: set[str] = set()
 
     def record(refs: set[str], members: list[int]) -> None:
         for ref in refs:
@@ -590,43 +725,53 @@ def _order_dependent_refs(pre: "WorldState", hop_effects: list[tuple[Any, Any, l
             feeders = {k for k in members if touched[k][0] & sources}
             out.setdefault(ref, set()).update(writers | feeders or set(members))
 
-    identity = list(range(n))
     for members in groups.values():
         if len(members) < 2:
             continue
-        group_writes = set().union(*(touched[i][0] for i in members))
-        if len(members) <= _EXACT_ORDER_LIMIT:
-            orders = itertools.permutations(members)
-        else:
-            swaps = []
-            for a in range(len(members)):
-                for b in range(a + 1, len(members)):
-                    if interact(members[a], members[b]):
-                        sw = list(members)
-                        sw[a], sw[b] = sw[b], sw[a]
-                        swaps.append(sw)
-            orders = swaps + [list(reversed(members))]
-        for arrangement in orders:
-            order = identity[:]
-            for pos, idx in zip(sorted(members), arrangement):
-                order[pos] = idx
-            record(differing(actual, run(order), group_writes), members)
-    return out
-    identity = list(range(n))
-    for i in range(n):
-        wi, ri = touched[i]
-        for j in range(i + 1, n):
-            wj, rj = touched[j]
-            if not (wi & (wj | rj) or wj & ri):
-                continue
-            swapped = identity[:]
-            swapped[i], swapped[j] = j, i
-            for ref in differing(actual, run(swapped), wi | wj):
-                out.setdefault(ref, set()).update((i, j))
-    for ref in differing(actual, run(identity[::-1]), all_writes):
-        writers = {i for i in range(n) if ref in touched[i][0]}
-        out.setdefault(ref, set()).update(writers or range(n))
-    return out
+        if _accumulation_commutes(pre, [hop_effects[i][2] for i in members]):
+            continue
+        fields = sorted(set().union(*(touched[i][0] for i in members)))
+        at_start = {loc: _value_key(_resolve_ref(pre, loc)) for loc in fields}
+        wanted = tuple(_value_key(_resolve_ref(actual, loc)) for loc in fields)
+
+        def key(ov: dict[str, Any], undefined: frozenset[str]) -> tuple[str, ...]:
+            return tuple("<undefined>" if loc in undefined
+                         else _value_key((True, ov[loc])) if loc in ov else at_start[loc]
+                         for loc in fields)
+
+        layer: dict[tuple[int, tuple[str, ...]], tuple[dict[str, Any], frozenset[str]]] = {
+            (0, key({}, frozenset())): ({}, frozenset())}
+        work = 0
+        for _ in members:
+            nxt: dict[tuple[int, tuple[str, ...]], tuple[dict[str, Any], frozenset[str]]] = {}
+            for (mask, _), (ov, undefined) in layer.items():
+                for pos, i in enumerate(members):
+                    if mask >> pos & 1:
+                        continue
+                    work += 1
+                    writes, reads = touched[i]
+                    if reads & undefined:
+                        new_ov, new_undefined = ov, undefined | writes
+                    else:
+                        try:
+                            new_ov, new_undefined = _apply_through(pre, ov, hop_effects[i][2]), undefined - writes
+                        except Exception:  # noqa: BLE001 - this order cannot apply the firing
+                            new_ov, new_undefined = ov, undefined | writes
+                    nxt.setdefault((mask | 1 << pos, key(new_ov, new_undefined)), (new_ov, new_undefined))
+                if work > _ORDER_CHECK_BUDGET:
+                    break
+            layer = nxt
+            if work > _ORDER_CHECK_BUDGET:
+                break
+        outcomes = {k for _, k in layer} if work <= _ORDER_CHECK_BUDGET else set()
+        if wanted not in outcomes:
+            # over budget (or the order actually used is not among the outcomes, which would mean
+            # this check does not model the hop): nothing is claimed about these fields
+            unverified.update(fields)
+            record(set(fields), members)
+            continue
+        record({loc for k in outcomes for loc, got, want in zip(fields, k, wanted) if got != want}, members)
+    return out, unverified
 
 
 def propagate(
@@ -672,19 +817,21 @@ def propagate(
             break
 
         # Same-hop write conflicts. Effects of one hop are applied in sorted (rule id, relation
-        # id) order. A conflict is a reference whose value after the hop would differ if the
-        # firings ran in another order: then the result depends only on identifier ordering. The
-        # order is kept for backward compatibility; the conflict is reported (see
-        # `_order_dependent_refs`). The effects of one firing are an ordered sequence chosen by
+        # id) order. A conflict is a field whose value after the hop would differ if the firings
+        # ran in another order: then the result depends only on identifier ordering. The order is
+        # kept for backward compatibility; the conflict is reported (see `_order_dependent_refs`;
+        # `orderVerified: false` marks a field the check could not finish and does not vouch for). The effects of one firing are an ordered sequence chosen by
         # the rule's author (e.g. "reset to 0, then add 1") and are never a conflict on their own.
         writes_by_ref: dict[str, dict[tuple[str, str], list[tuple[str, Any]]]] = {}
         for rule, rel, bound_effs in hop_effects:
             for eff in bound_effs:
-                ref_key = eff.ref[4:] if eff.ref.startswith("var.") else eff.ref
+                ref_key = _ref_location(eff.ref, write=True)
                 writes_by_ref.setdefault(ref_key, {}).setdefault((rule.id, rel.id), []).append((eff.op, eff.value))
 
         # Apply synchronously per hop so hop number strictly equals causal depth!
-        pre_hop = cur.clone() if len(hop_effects) > 1 else None
+        # Orders can only matter when some firings share a field; only then keep the state
+        # before the hop to check them.
+        pre_hop = cur.clone() if _firings_interact(hop_effects) else None
         any_state_change = False
         written: dict[str, dict[tuple[str, str], Any]] = {}
         for rule, rel, bound_effs in hop_effects:
@@ -692,7 +839,7 @@ def propagate(
             for eff in bound_effs:
                 eff.apply(cur)
             for eff in bound_effs:
-                ref_key = eff.ref[4:] if eff.ref.startswith("var.") else eff.ref
+                ref_key = _ref_location(eff.ref, write=True)
                 written.setdefault(ref_key, {})[(rule.id, rel.id)] = _resolve_ref(cur, eff.ref)[1]
             after_sig = cur.canonical_signature()
             fired_pairs.add((rule.id, rel.id))
@@ -713,7 +860,8 @@ def propagate(
 
         if pre_hop is not None:
             labels = [f"{rule.id}@{rel.id}" for rule, rel, _ in hop_effects]
-            for ref_key, involved in sorted(_order_dependent_refs(pre_hop, hop_effects, cur).items()):
+            order_dependent, unverified = _order_dependent_refs(pre_hop, hop_effects, cur)
+            for ref_key, involved in sorted(order_dependent.items()):
                 firings = writes_by_ref.get(ref_key, {})
                 left = written.get(ref_key, {})
                 write_conflicts.append({
@@ -725,6 +873,7 @@ def propagate(
                         for op, val in seq
                     ],
                     "orderSensitiveFirings": [labels[i] for i in sorted(involved)],
+                    "orderVerified": ref_key not in unverified,
                     "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
                 })
 
@@ -1169,24 +1318,24 @@ def simulate(
 def _diff_states(base: WorldState, alt: WorldState) -> list[dict[str, Any]]:
     diffs: list[dict[str, Any]] = []
     for k in sorted(set(base.vars.keys()) | set(alt.vars.keys())):
-        if base.vars.get(k) != alt.vars.get(k):
+        if _value_key((k in base.vars, base.vars.get(k))) != _value_key((k in alt.vars, alt.vars.get(k))):
             diffs.append({"ref": f"var.{k}", "baseline": base.vars.get(k), "counterfactual": alt.vars.get(k)})
     for eid in sorted(set(base.entities.keys()) | set(alt.entities.keys())):
         ba = base.entities[eid].attrs if eid in base.entities else {}
         aa = alt.entities[eid].attrs if eid in alt.entities else {}
         for ak in sorted(set(ba.keys()) | set(aa.keys())):
-            if ba.get(ak) != aa.get(ak):
+            if _value_key((ak in ba, ba.get(ak))) != _value_key((ak in aa, aa.get(ak))):
                 diffs.append({"ref": f"entity.{eid}.{ak}", "baseline": ba.get(ak), "counterfactual": aa.get(ak)})
     for rid in sorted(set(base.relations.keys()) | set(alt.relations.keys())):
         br = base.relations.get(rid)
         ar = alt.relations.get(rid)
         if br and ar:
-            if br.active != ar.active:
+            if _value_key((True, br.active)) != _value_key((True, ar.active)):
                 diffs.append({"ref": f"rel.{rid}.active", "baseline": br.active, "counterfactual": ar.active})
-            if br.weight != ar.weight:
+            if _value_key((True, br.weight)) != _value_key((True, ar.weight)):
                 diffs.append({"ref": f"rel.{rid}.weight", "baseline": br.weight, "counterfactual": ar.weight})
             for ak in sorted(set(br.attrs) | set(ar.attrs)):
-                if br.attrs.get(ak) != ar.attrs.get(ak):
+                if _value_key((ak in br.attrs, br.attrs.get(ak))) != _value_key((ak in ar.attrs, ar.attrs.get(ak))):
                     diffs.append({"ref": f"rel.{rid}.{ak}", "baseline": br.attrs.get(ak),
                                   "counterfactual": ar.attrs.get(ak)})
     return diffs
@@ -1231,12 +1380,18 @@ def counterfactual(
     goal_delta = None
     if goal is not None:
         # Reachable means what `plan` means: within `horizon` steps (the goal may be met at any
-        # step, or already at step 0), no final hard constraint violated, no path invariant broken.
+        # step, or already at step 0), no final hard constraint violated, no path invariant broken;
+        # steps pass with nobody acting exactly when the simulations above let them.
         def _reach(st: WorldState) -> dict[str, Any]:
-            return plan(st, goal, actions, prop_rules, constraints, max_depth=horizon, max_states=200_000)
+            return plan(st, goal, actions, prop_rules, constraints, max_depth=horizon, max_states=200_000,
+                        idle="always" if include_idle_branch else "when_stuck")
 
         pb, pa = _reach(initial_state), _reach(alt_state)
-        determined = "undetermined_truncated" not in (pb["reachabilityStatus"], pa["reachabilityStatus"])
+        # A search that met a write conflict (a value depending on rule order) at step 0 or on a
+        # step it applied may answer differently under another rule order: not determined.
+        order_dependent = any(r.get("initialWriteConflicts") or r.get("writeConflictSteps") for r in (pb, pa))
+        determined = ("undetermined_truncated" not in (pb["reachabilityStatus"], pa["reachabilityStatus"])
+                      and not order_dependent)
         goal_delta = {
             "goalId": goal.id,
             "baselineReachableGoalPaths": [p["actionPath"] for p in pb["plans"]],
@@ -1244,6 +1399,7 @@ def counterfactual(
             "baselineReachability": pb["reachabilityStatus"],
             "counterfactualReachability": pa["reachabilityStatus"],
             "flipsReachability": (pb["reachable"] != pa["reachable"]) if determined else None,
+            "dependsOnRuleOrder": order_dependent,
         }
 
     return {
@@ -1609,6 +1765,7 @@ def plan(
     max_states: int = 256,
     memoize: bool = True,
     require_proven_hard_constraints: bool = False,
+    idle: str = "never",
 ) -> dict[str, Any]:
     """Operator 6: Forward BFS Goal Planner + Explicit Structural & Leverage-Gap Diagnostics.
 
@@ -1630,6 +1787,15 @@ def plan(
     them to look for proven plans. That flag only applies together with
     `require_hard_constraints=True`.
 
+    `writeConflictSteps` counts the steps the search applied whose rules had a write conflict
+    (a field whose value depended on rule order); with `initialWriteConflicts` it says whether
+    the answer may depend on rule ids. A plan whose own steps had none does not.
+
+    `idle` says when a step may pass with nobody acting (time moves and the rules react):
+    "never" (default), "when_stuck" (only when no action is legal, as `simulate` does) or
+    "always" (as `simulate(include_idle_branch=True)` does). An idle step is `None` in
+    `actionPath`.
+
     The initial state is the first state of every path: with `require_hard_constraints=True`,
     if it already violates a hard path invariant nothing is reachable.
 
@@ -1638,6 +1804,8 @@ def plan(
     When `memoize=False`, disables state deduplication completely (full path expansion for ablation;
     `statesExpanded` counts every enqueued expansion including strictly cheaper re-entries).
     """
+    if idle not in ("never", "when_stuck", "always"):
+        raise ValueError(f"idle must be 'never', 'when_stuck' or 'always', not {idle!r}")
     action_by_id = {a.id: a for a in actions}
     init_prop = settle_initial(initial_state, prop_rules)
     init_chk = check(init_prop["finalState"], constraints)
@@ -1728,6 +1896,7 @@ def plan(
     expanded = 0
     memo_hits = 0
     truncated = False
+    conflict_steps = 0
     unknown_blockers: set[str] = set()
     hard_constraint_rejections: set[str] = set()
 
@@ -1742,14 +1911,18 @@ def plan(
             if b["reason"] == "precondition_unknown_missing_state":
                 unknown_blockers.add(f"Action `{b['actionId']}` is missing state fields {b['unknownPreconditions']}")
 
-        for la in enum_res["legalActions"]:
-            act = action_by_id[la["actionId"]]
+        moves: list[Action | None] = [action_by_id[la["actionId"]] for la in enum_res["legalActions"]]
+        if idle == "always" or (idle == "when_stuck" and not moves):
+            moves.append(None)                 # nobody acts: time passes and the rules react
+        for act in moves:
             step_res = _apply_step(cur_state, act, prop_rules, constraints)
             nxt = step_res["state"]
             chk = step_res["constraintCheck"]
-            new_path = path_ids + [act.id]
-            new_labels = path_labels + [act.label]
-            new_cost = round(cost + act.cost, 4)
+            if step_res["propagation"].get("writeConflicts"):
+                conflict_steps += 1
+            new_path = path_ids + [act.id if act is not None else None]
+            new_labels = path_labels + [act.label if act is not None else "<idle>"]
+            new_cost = round(cost + (act.cost if act is not None else 0.0), 4)
             inv_violated, inv_unknown = _path_invariant_status(chk, constraints)
             new_path_pending = tuple(sorted(set(path_pending) | set(inv_unknown)))
 
@@ -1787,7 +1960,7 @@ def plan(
                             hard_constraint_rejections.add(f"Path {new_path} meets the goal but violates hard constraint `{v['constraintId']}`")
 
             new_used = set(used)
-            if not act.repeatable:
+            if act is not None and not act.repeatable:
                 new_used.add(act.id)
             if memoize:
                 memo_key = _memo_key(nxt.canonical_signature(), new_used, new_path_pending)
@@ -1904,6 +2077,7 @@ def plan(
         "plans": found_plans,
         "pendingPlans": pending_plans,
         "statesExpanded": expanded,
+        "writeConflictSteps": conflict_steps,
         "memoizeEnabled": bool(memoize),
         "memoHits": memo_hits,
         "truncated": truncated,

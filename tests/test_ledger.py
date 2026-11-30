@@ -426,7 +426,7 @@ class TestQuestions(unittest.TestCase):
              "effects": [["var.src", "set", 2], ["var.out", "set_ref", "var.src"]]},
         ]
         refs = {c["ref"] for c in check_now(build(same_expression))["startWriteConflicts"]}
-        self.assertEqual(refs, {"src", "out"})
+        self.assertEqual(refs, {"var.src", "var.out"})
 
     def test_an_order_sensitive_max_at_the_start_is_a_conflict_whatever_the_rule_ids(self) -> None:
         # One settling rule raises the source, another takes the maximum of it: which runs first
@@ -442,7 +442,7 @@ class TestQuestions(unittest.TestCase):
                 {"kind": "constraint", "id": "high", "when": [["var.out", "gt", 1.5]]},
             ]
             with self.subTest(raiser=raiser):
-                self.assertIn("out", [c["ref"] for c in check_now(build(w))["startWriteConflicts"]])
+                self.assertIn("var.out", [c["ref"] for c in check_now(build(w))["startWriteConflicts"]])
 
     def test_a_settling_rule_that_contradicts_the_record_is_reported(self) -> None:
         w = self._ready_world() + [

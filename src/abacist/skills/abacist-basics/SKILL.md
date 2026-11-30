@@ -68,6 +68,9 @@ so with a `closed` entry and the search you did:
   ready"); such a rule may only assign values (set, set_ref, max_ref), never add. Answers list
   `startOverwrites` (a settle rule changed a recorded value) and `startWriteConflicts` (the
   result depends on which settle rule runs first): resolve those before relying on the answer.
+  `planWriteConflicts` is the same after a step of the plan; `"orderVerified": false` means the
+  rules were too many to check every order, not that they are safe. Two rules writing `true`
+  and `1` to the same field conflict: they are different values.
 
 ## 4. Ask
 

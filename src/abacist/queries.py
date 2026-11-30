@@ -339,7 +339,25 @@ def _start_findings(overwrites: list[dict[str, Any]] | None, conflicts: list[dic
     if overwrites:
         out["startOverwrites"] = overwrites
     if conflicts:
-        out["startWriteConflicts"] = conflicts
+        out["startWriteConflicts"] = [{**c, "ref": norm_ref(c["ref"])} for c in conflicts]
+    return out
+
+
+# Plans checked, cheapest first, for one whose steps do not depend on rule order.
+_PLAN_CONFLICT_CHECKS = 32
+_PLAN_CONFLICT_NOTE = ("every plan checked passes a step after which a field's value depends on the order in which "
+                       "rules run (see planWriteConflicts), i.e. only on rule ids; fix the rules")
+
+
+def _plan_conflicts(built: Built, acts: list[Action], path: list[str | None]) -> list[dict[str, Any]]:
+    """Write conflicts met by the rules after each step of `path` (step 0 is reported apart)."""
+    by_id = {a.id: a for a in acts}
+    st = settle_initial(built.state, built.rules)["finalState"]
+    out = []
+    for k, aid in enumerate(path, start=1):
+        res = _apply_step(st, by_id[aid] if aid is not None else None, built.rules, built.constraints)
+        out += [{"step": k, **c, "ref": norm_ref(c["ref"])} for c in res["propagation"].get("writeConflicts", [])]
+        st = res["state"]
     return out
 
 
@@ -441,7 +459,15 @@ def reachable(
                    "truncated": bool(res.get("truncated")), "withoutActors": sorted(set(without_actors))},
     }
     if plans:
-        best = plans[0]
+        # Prefer a plan none of whose steps leaves a field depending on rule order: it works
+        # whatever order the rules run in. Otherwise the cheapest plan, with its conflicts shown.
+        checked = [(p, _plan_conflicts(built, acts, p["actionPath"])) for p in plans[:_PLAN_CONFLICT_CHECKS]]
+        best, best_conflicts = next(((p, c) for p, c in checked if not c), checked[0])
+        if best is not plans[0]:
+            plans = [best] + [p for p in plans if p is not best]
+        if best_conflicts:
+            out["planWriteConflicts"] = best_conflicts
+            out.setdefault("notes", []).append(_PLAN_CONFLICT_NOTE)
         by_id = {a.id: a for a in acts}
         out["plan"] = {
             "steps": [{"action": aid, "label": by_id[aid].label, "actor": by_id[aid].actor} for aid in best["actionPath"]],
@@ -484,6 +510,11 @@ def reachable(
         out["contested"] = contested
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
+        if res.get("writeConflictSteps"):
+            out["search"]["writeConflictSteps"] = res["writeConflictSteps"]
+            out["notes"].append(f"the search passed {res['writeConflictSteps']} step(s) after which a field's value "
+                                "depended on the order in which rules run; under another rule order a plan "
+                                "might exist; fix the rules")
     start = _start_findings(res.get("initialOverwrites"), res.get("initialWriteConflicts"))
     out.update(start)
     for key in start:
