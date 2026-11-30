@@ -220,6 +220,7 @@ def simulate_concurrent(
         longest = max((len(o) for o in offers), default=0)
         for rank in range(longest):
             for node_offers in offers:
+                _checkpoint()
                 if rank >= len(node_offers):
                     continue
                 sig, cand = node_offers[rank]
@@ -237,6 +238,7 @@ def simulate_concurrent(
 
     branches = []
     for idx, node in enumerate(sorted(frontier, key=lambda n: [s["actionIds"] for s in n["steps"]]), start=1):
+        _checkpoint()
         chk = node.get("lastCheck") or check(node["state"], constraints)
         branches.append({
             "branchId": f"cbranch_{idx}",

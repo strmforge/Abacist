@@ -180,6 +180,27 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(out["final"]["status"], "cancelled")
         self.assertNotIn("result", out["final"])
 
+    def test_cancelling_a_simulate_task_stops_it_promptly(self) -> None:
+        server = create_server(Store(self.root), task_after=0.05)
+        h = self.world(server)
+        goals = [{"id": f"g{i}", "when": [["var.x", "eq", i % 13]]} for i in range(20)]
+
+        async def go() -> tuple[dict[str, Any], float]:
+            async with Client(server, extensions=[PollingTasks()]) as c:
+                created = await c.session.call_tool("simulate", {"world": h, "horizon": 30, "goals": goals},
+                                                    allow_claimed=True)
+                await asyncio.sleep(0.3)
+                await task_call(c.session, "tasks/cancel", created.task_id)
+                asked = time.monotonic()
+                while (got := await task_call(c.session, "tasks/get", created.task_id))["status"] == "working":
+                    if time.monotonic() - asked > 10:
+                        break
+                    await asyncio.sleep(0.02)
+                return got, time.monotonic() - asked
+        got, waited = run(go())
+        self.assertEqual(got["status"], "cancelled")
+        self.assertLess(waited, 2.0)
+
     def test_a_task_past_its_time_to_live_fails(self) -> None:
         server = create_server(Store(self.root), task_after=0.05, task_ttl_ms=400)
         h = self.world(server)

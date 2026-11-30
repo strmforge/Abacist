@@ -6,8 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from abacist import (StaleRevision, Store, WorldError, build, check_now, missing_facts, reachable,
-                     simulate_summary, what_if, without_actor)
+from abacist import (SearchCancelled, StaleRevision, Store, WorldError, build, check_now, missing_facts, reachable,
+                     search_guard, simulate, simulate_concurrent, simulate_summary, what_if, without_actor)
 
 
 def claim(cid, ref, value, evidence="observed", source="test fixture", **kw):
@@ -336,6 +336,70 @@ class TestQuestions(unittest.TestCase):
     def test_budget_cut_is_undetermined(self) -> None:
         r = reachable(build(migration_world()), "migrated", max_states=1)
         self.assertEqual(r["answer"], "undetermined")
+
+
+class TestSearchGuard(unittest.TestCase):
+    """Every phase of a search passes checkpoints, so a cancelled search stops promptly.
+
+    Counted rather than timed: a phase without checkpoints shows up as too few calls.
+    """
+
+    @staticmethod
+    def _world():
+        e = []
+        for i in range(4):
+            e.append(claim(f"c{i}", f"var.v{i}", 0, "observed", "start"))
+            e += [{"kind": "action", "id": f"v{i}_to_{j}", "actor": f"a{i}", "effects": [[f"var.v{i}", "set", j]],
+                   "repeatable": True} for j in (1, 2)]
+        return build(e)
+
+    @staticmethod
+    def _count(fn):
+        calls = [0]
+
+        def guard(n):
+            calls[0] += 1
+        with search_guard(guard):
+            out = fn()
+        return calls[0], out
+
+    def test_simulations_check_in_once_per_branch_they_return(self) -> None:
+        import sys
+        from abacist.queries import _now
+        w = self._world()
+        for name, run in (("simulate", lambda: simulate(_now(w), w.actions, w.rules, w.constraints, horizon=2,
+                                                          memoize_states=True)),
+                          ("simulate_concurrent", lambda: simulate_concurrent(_now(w), w.actions, w.rules,
+                                                                              w.constraints, horizon=2))):
+            with self.subTest(name):
+                own = [0]
+
+                def guard(n):
+                    # Count only checkpoints in the simulation function itself (frame 2 is the
+                    # caller of `_checkpoint`), not those in the joint-step enumeration it calls.
+                    if sys._getframe(2).f_code.co_name == name:
+                        own[0] += 1
+                with search_guard(guard):
+                    sim = run()
+                self.assertGreater(sim["branchCount"], 10)
+                self.assertGreaterEqual(own[0], sim["branchCount"])
+
+    def test_the_goal_summary_of_simulate_checks_in_per_branch_and_goal(self) -> None:
+        from abacist.queries import _now
+        w = self._world()
+        goals = [{"id": f"g{i}", "when": [["var.v0", "eq", i % 3]]} for i in range(5)]
+        core_calls, sim = self._count(lambda: simulate(_now(w), w.actions, w.rules, w.constraints, horizon=2,
+                                                       max_branches=2048, memoize_states=True))
+        total, _ = self._count(lambda: simulate_summary(w, horizon=2, goals=goals))
+        self.assertGreaterEqual(total - core_calls, sim["branchCount"] * len(goals))
+
+        def stop_after_simulation(n, seen=[0]):  # noqa: B006 - a counter shared across calls
+            seen[0] += 1
+            if seen[0] > core_calls:
+                raise SearchCancelled("cancelled")
+        with search_guard(stop_after_simulation):
+            with self.assertRaises(SearchCancelled):
+                simulate_summary(w, horizon=2, goals=goals)
 
 
 class TestValidation(unittest.TestCase):

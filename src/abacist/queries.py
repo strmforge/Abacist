@@ -26,6 +26,7 @@ from .core import (
     StatePredicate,
     _apply_step,
     _bind_effect,
+    _checkpoint,
     _bind_predicate,
     _diff_states,
     check,
@@ -587,6 +588,7 @@ def simulate_summary(
         counts = {"true": 0, "false": 0, "unknown": 0}
         example = None
         for b in sim["branches"]:
+            _checkpoint()
             vals = [p.evaluate(b["finalState"]) for p in g.conditions]
             v = "true" if all(x == "true" for x in vals) else ("false" if "false" in vals else "unknown")
             counts[v] += 1

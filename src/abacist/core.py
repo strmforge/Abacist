@@ -918,6 +918,7 @@ def simulate(
             longest = max((len(o) for o in offers_by_parent), default=0)
             for rank in range(longest):
                 for node_offers in offers_by_parent:
+                    _checkpoint()
                     if rank < len(node_offers):
                         _offer(*node_offers[rank])
 
@@ -936,6 +937,7 @@ def simulate(
         ),
         start=1,
     ):
+        _checkpoint()
         chk = node.get("lastCheck") or check(node["state"], constraints)
         second_order_events = [
             ev
