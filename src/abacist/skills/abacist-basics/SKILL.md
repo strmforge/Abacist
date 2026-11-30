@@ -77,6 +77,11 @@ few seconds until the status is `completed` (the answer is under `result`), `fai
 `wait_seconds: 0` to start a long search in the background at once. Hosts that support MCP
 tasks may handle this for you. Jobs end when the Abacist server stops.
 
+The server runs only a few searches at once. A job may first be `queued` (with its
+`queuePosition`); it starts by itself when a slot frees. If the server answers "busy", every
+slot and the queue are taken: wait a little and try again, or cancel a search you no longer
+need.
+
 Without MCP, the `abacist` command does the same work (`abacist --help`): for example
 `abacist record <world> entries.json`, `abacist ask <world> <goal>`; it prints JSON, and
 `--max-seconds` limits a search.

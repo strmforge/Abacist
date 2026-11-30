@@ -88,6 +88,7 @@ class Job:
         self.error: dict[str, Any] | None = None
         self.stop_reason: str | None = None
         self.settled: float | None = None
+        self.queued = True            # until a search slot is free
         self.runner: asyncio.Task[Any] | None = None
         self._stop = threading.Event()
 
@@ -124,15 +125,18 @@ class Job:
         self.updated_at = _now_iso()
         self.settled = time.monotonic()
 
-    def _message(self) -> str:
+    def _message(self, position: int | None = None) -> str:
+        if self.status == "working" and self.queued:
+            where = f" (position {position})" if position else ""
+            return f"{self.tool}: queued{where}, waiting for a free search slot"
         if self.status == "working":
             doing = "stopping" if self.stop_reason else "searching"
             return f"{self.tool}: {doing}, {self.work:,} search steps so far"
         return self.message
 
-    def view_task(self) -> dict[str, Any]:
-        """The task as `tasks/get` reports it (a DetailedTask)."""
-        out: dict[str, Any] = {"taskId": self.id, "status": self.status, "statusMessage": self._message(),
+    def view_task(self, position: int | None = None) -> dict[str, Any]:
+        """The task as `tasks/get` reports it (a DetailedTask). A queued task is 'working'."""
+        out: dict[str, Any] = {"taskId": self.id, "status": self.status, "statusMessage": self._message(position),
                                "createdAt": self.created_at, "lastUpdatedAt": self.updated_at,
                                "ttlMs": self.ttl_ms, "pollIntervalMs": self.poll_ms}
         if self.status == "completed":
@@ -141,11 +145,14 @@ class Job:
             out["error"] = self.error
         return out
 
-    def view_job(self) -> dict[str, Any]:
-        """The job as the `job_status` tool reports it."""
-        out: dict[str, Any] = {"job": self.id, "tool": self.tool, "status": self.status,
-                               "message": self._message(), "searchSteps": self.work,
+    def view_job(self, position: int | None = None) -> dict[str, Any]:
+        """The job as the `job_status` tool reports it: queued, working, completed, failed or cancelled."""
+        status = "queued" if self.status == "working" and self.queued else self.status
+        out: dict[str, Any] = {"job": self.id, "tool": self.tool, "status": status,
+                               "message": self._message(position), "searchSteps": self.work,
                                "startedAt": self.created_at, "updatedAt": self.updated_at}
+        if status == "queued" and position:
+            out["queuePosition"] = position
         if self.status == "working":
             out["pollAfterSeconds"] = max(1, round(self.poll_ms / 1000))
         elif self.status == "completed":
@@ -174,22 +181,60 @@ def _stopped(job: Job) -> bool:
     return True
 
 
-class Jobs:
-    """Registry of background searches, shared by plain jobs and MCP tasks.
+class Busy(UsageError):
+    """Every search slot is taken and the queue is full."""
 
-    `ttl_ms` is how long a job lives from creation, `poll_ms` the suggested polling interval,
-    and `max_running` how many may run at once; beyond that, calls are answered directly.
+
+class Jobs:
+    """Registry of searches, shared by direct answers, plain jobs and MCP tasks.
+
+    `ttl_ms` is how long a job lives from creation and `poll_ms` the suggested polling
+    interval. At most `max_running` searches compute at once (they share one Python process,
+    so more would only slow each other down); up to `max_waiting` more wait in line, first
+    come first served, and show as queued. Beyond that a new search is refused as busy
+    rather than kept waiting.
+
+    All bookkeeping happens on the event loop thread, so it needs no lock; it uses no asyncio
+    primitives, so one registry can serve successive event loops.
     """
 
-    def __init__(self, *, ttl_ms: int = 3_600_000, poll_ms: int = 1_000, max_running: int = 8):
+    def __init__(self, *, ttl_ms: int = 3_600_000, poll_ms: int = 1_000, max_running: int = 4,
+                 max_waiting: int = 32):
         self.ttl_ms = ttl_ms
         self.poll_ms = poll_ms
         self.max_running = max_running
+        self.max_waiting = max_waiting
         self.jobs: dict[str, Job] = {}
+        self.in_use = 0
+        self.waiting: list[Job] = []
 
     def new(self, tool: str, kind: str) -> Job:
         self.purge()
         return Job(tool, kind, self.ttl_ms, self.poll_ms)
+
+    def full(self) -> bool:
+        return self.in_use + len(self.waiting) >= self.max_running + self.max_waiting
+
+    def position(self, job: Job) -> int | None:
+        return self.waiting.index(job) + 1 if job in self.waiting else None
+
+    async def _take_slot(self, job: Job) -> None:
+        """Wait in line for a search slot; a cancelled or expired job leaves the line."""
+        self.waiting.append(job)
+        try:
+            while True:
+                if job._stop.is_set():            # checked before taking a slot, never after
+                    raise SearchCancelled(job.stop_reason or "stopped")
+                if job.expired():
+                    job.stop("expired")
+                    raise SearchCancelled("expired")
+                if self.waiting[0] is job and self.in_use < self.max_running:
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            self.waiting.remove(job)
+        self.in_use += 1
+        job.queued = False
 
     def purge(self) -> None:
         for jid, job in list(self.jobs.items()):
@@ -197,9 +242,6 @@ class Jobs:
                 del self.jobs[jid]
             elif job.expired() and job.status not in TERMINAL:
                 job.stop("expired")
-
-    def running(self) -> int:
-        return sum(1 for j in self.jobs.values() if j.status not in TERMINAL)
 
     def get(self, job_id: str, kind: str) -> Job | None:
         self.purge()
@@ -215,18 +257,26 @@ class Jobs:
         """Run `work` (a coroutine factory) for `job`; wait up to `wait` seconds (None: until done).
 
         Returns True if it finished within the wait; otherwise the job is registered (so a
-        status request for its id resolves at once) and keeps running in the background.
+        status request for its id resolves at once) and keeps running, or waiting for a slot,
+        in the background. Raises `Busy` if every slot is taken and the queue is full.
         """
+        if self.full():
+            raise Busy(f"busy: {self.in_use} searches are running and {len(self.waiting)} are waiting, the most "
+                       "this server takes; try again in a little while, or stop a search you no longer need "
+                       "with job_cancel")
+
         async def run() -> Any:
-            with search_guard(job.guard):
-                return await work()
+            await self._take_slot(job)
+            try:
+                with search_guard(job.guard):
+                    return await work()
+            finally:
+                self.in_use -= 1
 
         runner = asyncio.create_task(run())
         job.runner = runner
         try:
             done, _ = await asyncio.wait({runner}, timeout=wait)
-            if not done and self.running() >= self.max_running:
-                done, _ = await asyncio.wait({runner})          # too many jobs: answer directly
         except asyncio.CancelledError:
             job.stop("the request was cancelled")
             raise
@@ -243,9 +293,11 @@ class Jobs:
         if await self.start(job, lambda: anyio.to_thread.run_sync(compute), max(wait_seconds, 0.05)):
             return job.runner.result()                          # type: ignore[union-attr]
         job.runner.add_done_callback(lambda _t: self._settle_plain(job))  # type: ignore[union-attr]
+        status = "queued" if job.queued else "working"
+        doing = "is waiting for a free search slot" if job.queued else f"is still searching after {wait_seconds:g} s"
         return {
-            "job": job.id, "tool": tool, "status": "working",
-            "message": f"{tool} is still searching after {wait_seconds:g} s and continues in the background",
+            "job": job.id, "tool": tool, "status": status,
+            "message": f"{tool} {doing} and continues in the background",
             "next": ("call job_status with this job id every few seconds until its status is completed, "
                      "failed or cancelled; call job_cancel to stop the search"),
         }
@@ -316,7 +368,8 @@ class TasksExtension(Extension):
     # ------------------------------------------------------------ tools/call
     async def intercept_tool_call(self, params: Any, ctx: Any, call_next: Any) -> Any:
         if (params.name not in self.tool_names or ctx.protocol_version not in MODERN_PROTOCOL_VERSIONS
-                or not declares_tasks(params.meta)):
+                or not declares_tasks(params.meta) or self.registry.full()):
+            # A full queue is refused by the tool itself, as an ordinary "busy" tool error.
             return await call_next(ctx)
         job = self.registry.new(params.name, "task")
 
@@ -346,7 +399,8 @@ class TasksExtension(Extension):
         return job
 
     async def _get(self, ctx: Any, params: TaskIdParams) -> dict[str, Any]:
-        return {"resultType": "complete", **self._lookup(params).view_task()}
+        job = self._lookup(params)
+        return {"resultType": "complete", **job.view_task(self.registry.position(job))}
 
     async def _update(self, ctx: Any, params: UpdateTaskParams) -> dict[str, Any]:
         # Abacist never asks for input during a task, so no key is ever outstanding and every

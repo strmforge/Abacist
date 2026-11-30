@@ -246,6 +246,48 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(out["later"]["searchSteps"], out["stopped"]["searchSteps"])   # no more work done
         self.assertNotIn("result", out["stopped"])
 
+    def test_a_full_server_queues_then_refuses_instead_of_blocking(self) -> None:
+        # Several agents share one server: searches beyond the running limit wait in line and
+        # say so at once; beyond the queue they are refused as busy. No call blocks.
+        server = create_server(Store(self.root), max_running=2, max_waiting=2)
+        h = self.world(server)
+
+        async def go() -> dict[str, Any]:
+            out: dict[str, Any] = {"handed": [], "seconds": []}
+            async with Client(server) as c:
+                for _ in range(4):
+                    t0 = time.monotonic()
+                    out["handed"].append(payload(await c.call_tool("ask_reachable",
+                                                                   {"world": h, **LONG, "wait_seconds": 0})))
+                    out["seconds"].append(time.monotonic() - t0)
+                t0 = time.monotonic()
+                out["busy"] = await c.call_tool("ask_reachable", {"world": h, **SHORT, "wait_seconds": 0})
+                out["seconds"].append(time.monotonic() - t0)
+                ids = [j["job"] for j in out["handed"]]
+                out["queued"] = payload(await c.call_tool("job_status", {"job": ids[3]}))
+                await c.call_tool("job_cancel", {"job": ids[2]})          # leaves the line without running
+                await c.call_tool("job_cancel", {"job": ids[0]})          # frees a slot for the last one
+                deadline = time.monotonic() + 10
+                while True:
+                    states = [payload(await c.call_tool("job_status", {"job": j})) for j in ids]
+                    if (states[0]["status"] == "cancelled" and states[2]["status"] == "cancelled"
+                            and states[3]["status"] == "working") or time.monotonic() > deadline:
+                        break
+                    await asyncio.sleep(0.05)
+                out["states"] = states
+                for j in ids:
+                    await c.call_tool("job_cancel", {"job": j})
+            return out
+        out = run(go())
+        self.assertEqual([j["status"] for j in out["handed"]], ["working", "working", "queued", "queued"])
+        self.assertTrue(all(s < 1.0 for s in out["seconds"]), out["seconds"])
+        self.assertTrue(out["busy"].is_error)
+        self.assertIn("busy", out["busy"].content[0].text)
+        self.assertEqual((out["queued"]["status"], out["queued"]["queuePosition"]), ("queued", 2))
+        states = out["states"]
+        self.assertEqual([s["status"] for s in states], ["cancelled", "working", "cancelled", "working"])
+        self.assertEqual(states[2]["searchSteps"], 0)                 # the queued job never ran
+
     def test_plain_job_tools_reject_bad_input(self) -> None:
         server = create_server(Store(self.root))
         h = self.world(server)

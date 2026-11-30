@@ -109,15 +109,18 @@ def _tool_errors(fn: Callable[[], Any]) -> Any:
         raise ToolError(str(exc)) from exc
 
 
-def create_server(store: Store | None = None, *, task_after: float = 2.0, task_ttl_ms: int = 3_600_000) -> MCPServer:
+def create_server(store: Store | None = None, *, task_after: float = 2.0, task_ttl_ms: int = 3_600_000,
+                  max_running: int = 4, max_waiting: int = 32) -> MCPServer:
     """Build the server.
 
     A search still running after `task_after` seconds becomes an MCP task for clients that
     declare the tasks extension on the call; for other clients it becomes a plain job after
-    the call's `wait_seconds`. Jobs and tasks live `task_ttl_ms` from creation.
+    the call's `wait_seconds`. Jobs and tasks live `task_ttl_ms` from creation. At most
+    `max_running` searches compute at once and `max_waiting` more wait in line; beyond that
+    a search is refused as busy.
     """
     svc = Service(store or Store())
-    jobs = Jobs(ttl_ms=task_ttl_ms)
+    jobs = Jobs(ttl_ms=task_ttl_ms, max_running=max_running, max_waiting=max_waiting)
     tasks = TasksExtension(jobs, SEARCH_TOOLS, task_after=task_after)
 
     @contextlib.asynccontextmanager
@@ -208,25 +211,26 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
 
     @server.tool(description=(
         "Follow a background search: a search tool that returned {'job': <id>} keeps running. Returns its "
-        "status (working / completed / failed / cancelled) and progress; when completed, 'result' holds the "
-        "answer exactly as the search tool would have returned it. Jobs end when this server stops."))
+        "status (queued / working / completed / failed / cancelled) and progress; when completed, 'result' "
+        "holds the answer exactly as the search tool would have returned it. A queued job waits for one of "
+        "the few searches this server runs at once. Jobs end when this server stops."))
     async def job_status(job: str) -> dict[str, Any]:
         found = jobs.get(job, "job")
         if found is None:
             raise ToolError(f"no job {job!r}: it never existed here, expired an hour after it started, "
                             "or the server was restarted")
-        return found.view_job()
+        return found.view_job(jobs.position(found))
 
     @server.tool(description=(
-        "Stop a background search. It stops at its next step; job_status then shows 'cancelled'. "
-        "A job that already ended is left as it is."))
+        "Stop a background search, running or queued. It stops at its next step; job_status then shows "
+        "'cancelled'. A job that already ended is left as it is."))
     async def job_cancel(job: str) -> dict[str, Any]:
         found = jobs.get(job, "job")
         if found is None:
             raise ToolError(f"no job {job!r}")
         if found.status == "working":
             found.stop("cancelled")
-        return found.view_job()
+        return found.view_job(jobs.position(found))
 
     @server.tool(description=(
         "Read a usage guide (for hosts without MCP skills support). topic 'index' lists the guides."))
@@ -242,10 +246,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--task-after", type=float, default=2.0, metavar="SECONDS",
                         help="hand a search back as an MCP task after this long, if the client supports tasks "
                              "(default: 2)")
+    parser.add_argument("--max-running", type=int, default=4, metavar="N",
+                        help="searches computed at once (default: 4)")
+    parser.add_argument("--max-waiting", type=int, default=32, metavar="N",
+                        help="searches that may wait in line for a slot; more are refused as busy (default: 32)")
     args = parser.parse_args(argv)
     if args.task_after < 0:
         parser.error("--task-after must not be negative")
-    create_server(Store(args.root), task_after=args.task_after).run("stdio")
+    if args.max_running < 1 or args.max_waiting < 0:
+        parser.error("--max-running must be at least 1 and --max-waiting at least 0")
+    create_server(Store(args.root), task_after=args.task_after, max_running=args.max_running,
+                  max_waiting=args.max_waiting).run("stdio")
 
 
 if __name__ == "__main__":

@@ -123,8 +123,16 @@ in the background at once. Clients that declare the MCP Tasks extension
 (`--task-after`) back as an MCP task instead, polled with `tasks/get`.
 
 Jobs and tasks are kept in memory by the server process. They live an hour from creation and
-end with the server: for a stdio server, when the client disconnects. A cancelled or expired
-search stops at its next step rather than running on in the background.
+end with the server: for a stdio server, when the client disconnects. A client that starts a
+new server for every call (some command-line clients do, unless told to keep it running) keeps
+the worlds, which are files, but loses its job ids. A cancelled or expired search stops at its
+next step rather than running on in the background.
+
+Several agents can share one server. It computes at most four searches at once
+(`--max-running`); further ones wait in line and report `"status": "queued"` with their
+position, and can be cancelled while they wait. When 32 are already waiting (`--max-waiting`),
+a new search is refused at once with a "busy" tool error, rather than left waiting until the
+client times out.
 
 Example client configuration (adjust to your host):
 
