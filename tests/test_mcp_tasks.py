@@ -201,6 +201,74 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(got["status"], "cancelled")
         self.assertLess(waited, 2.0)
 
+    # ---------------------------------------------------------- plain-tool jobs (any client)
+    def test_a_plain_job_reports_the_same_answer_through_job_status(self) -> None:
+        server = create_server(Store(self.root))
+        h = self.world(server)
+
+        async def go() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[str]]:
+            async with Client(server) as c:
+                direct = payload(await c.call_tool("ask_reachable", {"world": h, **SHORT}))
+                handed = payload(await c.call_tool("ask_reachable", {"world": h, **SHORT, "wait_seconds": 0}))
+                seen = []
+                while True:
+                    st = payload(await c.call_tool("job_status", {"job": handed["job"]}))
+                    seen.append(st["status"])
+                    if st["status"] != "working":
+                        return direct, handed, st, seen
+                    await asyncio.sleep(0.05)
+        direct, handed, final, seen = run(go())
+        self.assertEqual(handed["status"], "working")
+        self.assertIn("job_status", handed["next"])
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(final["result"], direct)
+
+    def test_cancelling_a_plain_job_stops_the_search(self) -> None:
+        server = create_server(Store(self.root))
+        h = self.world(server)
+
+        async def go() -> dict[str, Any]:
+            async with Client(server) as c:
+                handed = payload(await c.call_tool("ask_reachable", {"world": h, **LONG, "wait_seconds": 0}))
+                jid = handed["job"]
+                await asyncio.sleep(0.3)
+                running = payload(await c.call_tool("job_status", {"job": jid}))
+                await c.call_tool("job_cancel", {"job": jid})
+                while (st := payload(await c.call_tool("job_status", {"job": jid})))["status"] == "working":
+                    await asyncio.sleep(0.02)
+                await asyncio.sleep(0.3)
+                later = payload(await c.call_tool("job_status", {"job": jid}))
+                return {"running": running, "stopped": st, "later": later}
+        out = run(go())
+        self.assertEqual(out["running"]["status"], "working")
+        self.assertGreater(out["running"]["searchSteps"], 0)
+        self.assertEqual(out["stopped"]["status"], "cancelled")
+        self.assertEqual(out["later"]["searchSteps"], out["stopped"]["searchSteps"])   # no more work done
+        self.assertNotIn("result", out["stopped"])
+
+    def test_plain_job_tools_reject_bad_input(self) -> None:
+        server = create_server(Store(self.root))
+        h = self.world(server)
+
+        async def go() -> list[Any]:
+            async with Client(server) as c:
+                return [await c.call_tool("job_status", {"job": "nope"}),
+                        await c.call_tool("job_cancel", {"job": "nope"}),
+                        await c.call_tool("ask_reachable", {"world": h, **SHORT, "wait_seconds": -1})]
+        for res in run(go()):
+            self.assertTrue(res.is_error)
+
+    def test_a_tasks_client_gets_a_task_not_a_plain_job(self) -> None:
+        server = create_server(Store(self.root), task_after=30)
+        h = self.world(server)
+
+        async def go() -> dict[str, Any]:
+            async with Client(server, extensions=[PollingTasks()]) as c:
+                return payload(await c.call_tool("ask_reachable", {"world": h, **SHORT, "wait_seconds": 0}))
+        out = run(go())
+        self.assertNotIn("job", out)
+        self.assertEqual(out["answer"], "undetermined")
+
     def test_a_task_past_its_time_to_live_fails(self) -> None:
         server = create_server(Store(self.root), task_after=0.05, task_ttl_ms=400)
         h = self.world(server)

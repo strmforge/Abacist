@@ -1,15 +1,17 @@
 """Abacist as an MCP server (optional dependency: pip install "abacist[mcp]").
 
-The protocol is stateless (MCP 2026-07-28): a world lives in a file store and every tool
-takes a world handle "<id>@<revision>". Writes return the new handle; a write against an old
-revision is refused, so two agents cannot silently overwrite each other.
+The protocol is stateless (MCP 2026-07-28, older versions through the SDK): a world lives in a
+file store and every tool takes a world handle "<id>@<revision>". Writes return the new handle;
+a write against an old revision is refused, so two agents cannot silently overwrite each other.
 
-The server also ships its usage guides as skills (MCP Skills extension,
-"io.modelcontextprotocol/skills"): hosts that support skills load only each guide's name and
-description up front. Hosts that do not can read the same text with the `abacist_guide` tool.
+Everything works with plain tools, on any MCP client:
+- usage guides through the `abacist_guide` tool;
+- long searches as background jobs: a search tool still running after `wait_seconds` returns a
+  job id, and `job_status` / `job_cancel` follow it up.
 
-Searches that run longer than a couple of seconds are handed back as tasks (MCP Tasks
-extension, "io.modelcontextprotocol/tasks") to clients that declare it; see `mcp_tasks`.
+Clients that support the MCP Skills extension ("io.modelcontextprotocol/skills") also get the
+guides as skills, and clients that declare the MCP Tasks extension ("io.modelcontextprotocol/
+tasks") on a call get a slow search back as a task instead (see `mcp_tasks`).
 """
 from __future__ import annotations
 
@@ -17,7 +19,6 @@ import argparse
 import contextlib
 import hashlib
 from collections.abc import AsyncIterator, Callable
-from pathlib import Path
 from typing import Any
 
 import mcp_types
@@ -29,14 +30,15 @@ from mcp.shared.exceptions import MCPError
 
 from . import __version__
 from .core import SearchCancelled
-from .mcp_tasks import TasksExtension
-from .queries import check_now, reachable, simulate_summary, what_if, without_actor
-from .store import StaleRevision, Store, UnknownWorld
-from .world import EVIDENCE, Built, WorldError, build
+from .mcp_tasks import Jobs, TasksExtension
+from .service import SKILLS_DIR, Service, Skill, UsageError, load_skills
+from .store import Store
+from .world import EVIDENCE
+
+__all__ = ["GetSkillParams", "ListSkillsParams", "SKILLS_DIR", "SKILLS_ID", "SEARCH_TOOLS", "Skill",
+           "SkillsExtension", "create_server", "load_skills", "main"]
 
 SEARCH_TOOLS = {"ask_reachable", "ask_without", "ask_what_if", "simulate"}
-
-SKILLS_DIR = Path(__file__).resolve().parent / "skills"
 SKILLS_ID = "io.modelcontextprotocol/skills"
 INVALID_PARAMS = -32602
 
@@ -44,46 +46,21 @@ INSTRUCTIONS = """Abacist keeps a ledger of facts, each with its evidence ("obse
 "assumed") and source, plus the actions, constraints and goals of a situation. It answers
 what is reachable and how, what facts are missing, and what each answer rests on. It never
 guesses: a field nobody recorded is unknown, and two sources that disagree are reported, not
-resolved. Read the abacist-basics guide before first use."""
+resolved. Read the abacist-basics guide (abacist_guide) before first use. A search that runs
+long returns a job id instead of its answer: follow it with job_status, stop it with job_cancel."""
+
+WAIT_DOC = (" `wait_seconds` (default 20, 0 to 3600): if the search is still running after that long, the "
+            "call returns {'job': <id>, 'status': 'working'} instead; follow it with job_status.")
 
 
 # ---------------------------------------------------------------- skills extension
-def _frontmatter(text: str) -> dict[str, Any]:
-    if not text.startswith("---\n"):
-        raise ValueError("SKILL.md must start with YAML frontmatter")
-    head = text[4:text.index("\n---", 4)]
-    out: dict[str, Any] = {}
-    for line in head.splitlines():
-        if line.strip() and not line.startswith((" ", "#")):
-            key, _, value = line.partition(":")
-            out[key.strip()] = value.strip().strip('"')
-    if not out.get("name") or not out.get("description"):
-        raise ValueError("SKILL.md frontmatter needs name and description")
-    return out
-
-
-class Skill:
-    def __init__(self, root: Path):
-        self.name = root.name
-        self.files: dict[str, bytes] = {
-            p.relative_to(root).as_posix(): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
-        }
-        self.frontmatter = _frontmatter(self.files["SKILL.md"].decode("utf-8"))
-        if self.frontmatter["name"] != self.name:
-            raise ValueError(f"skill directory {self.name!r} does not match its name {self.frontmatter['name']!r}")
-        self.uri = f"skill://{self.name}/SKILL.md"
-
-    def entry(self) -> dict[str, Any]:
-        return {
-            "uri": self.uri,
-            "frontmatter": self.frontmatter,
-            "resources": [{"uri": f"skill://{self.name}/{rel}", "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
-                           "size": len(data)} for rel, data in self.files.items()],
-        }
-
-
-def load_skills(root: Path = SKILLS_DIR) -> dict[str, Skill]:
-    return {p.name: Skill(p) for p in sorted(root.iterdir()) if (p / "SKILL.md").is_file()}
+def skill_entry(s: Skill) -> dict[str, Any]:
+    return {
+        "uri": s.uri,
+        "frontmatter": s.frontmatter,
+        "resources": [{"uri": f"skill://{s.name}/{rel}", "digest": "sha256:" + hashlib.sha256(data).hexdigest(),
+                       "size": len(data)} for rel, data in s.files.items()],
+    }
 
 
 class ListSkillsParams(mcp_types.RequestParams):
@@ -114,63 +91,62 @@ class SkillsExtension(Extension):
                 MethodBinding("skills/get", GetSkillParams, self._get)]
 
     async def _list(self, ctx: Any, params: ListSkillsParams) -> dict[str, Any]:
-        return {"resultType": "complete", "skills": [s.entry() for s in self.skills.values()],
+        return {"resultType": "complete", "skills": [skill_entry(s) for s in self.skills.values()],
                 "ttlMs": 300_000, "cacheScope": "public"}
 
     async def _get(self, ctx: Any, params: GetSkillParams) -> dict[str, Any]:
         for s in self.skills.values():
             if s.uri == params.uri:
-                return {"resultType": "complete", "skill": s.entry(), "ttlMs": 300_000, "cacheScope": "public"}
+                return {"resultType": "complete", "skill": skill_entry(s), "ttlMs": 300_000, "cacheScope": "public"}
         raise MCPError(INVALID_PARAMS, f"not a skill served here: {params.uri}")
 
 
 # ---------------------------------------------------------------- server
+def _tool_errors(fn: Callable[[], Any]) -> Any:
+    try:
+        return fn()
+    except UsageError as exc:
+        raise ToolError(str(exc)) from exc
+
+
 def create_server(store: Store | None = None, *, task_after: float = 2.0, task_ttl_ms: int = 3_600_000) -> MCPServer:
-    """Build the server. Search calls still running after `task_after` seconds become tasks
-    for clients that declare the tasks extension; a task lives `task_ttl_ms` from creation."""
-    store = store or Store()
-    skills = load_skills()
-    tasks = TasksExtension(SEARCH_TOOLS, task_after=task_after, ttl_ms=task_ttl_ms)
+    """Build the server.
+
+    A search still running after `task_after` seconds becomes an MCP task for clients that
+    declare the tasks extension on the call; for other clients it becomes a plain job after
+    the call's `wait_seconds`. Jobs and tasks live `task_ttl_ms` from creation.
+    """
+    svc = Service(store or Store())
+    jobs = Jobs(ttl_ms=task_ttl_ms)
+    tasks = TasksExtension(jobs, SEARCH_TOOLS, task_after=task_after)
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Any) -> AsyncIterator[dict[str, Any]]:
         try:
             yield {}
         finally:
-            tasks.stop_all()          # running searches stop at their next checkpoint
+            jobs.stop_all()           # running searches stop at their next checkpoint
 
     server = MCPServer("abacist", title="Abacist", version=__version__, instructions=INSTRUCTIONS,
-                       extensions=[SkillsExtension(skills), tasks], lifespan=lifespan)
+                       extensions=[SkillsExtension(svc.skills), tasks], lifespan=lifespan)
 
-    def open_world(world: str) -> tuple[str, list[dict[str, Any]], Built]:
+    async def search(tool: str, compute: Callable[[], dict[str, Any]], wait_seconds: float) -> dict[str, Any]:
+        if not 0 <= wait_seconds <= 3600:
+            raise ToolError("wait_seconds must be between 0 and 3600")
         try:
-            wid, rev, entries, _ = store.load(world)
-            return f"{wid}@{rev[:16]}", entries, build(entries)
-        except (UnknownWorld, ValueError, WorldError) as exc:
-            raise ToolError(str(exc)) from exc
-
-    def search(fn: Callable[..., dict[str, Any]], *args: Any, **kwargs: Any) -> dict[str, Any]:
-        try:
-            return fn(*args, **kwargs)
-        except (KeyError, WorldError) as exc:
+            return await jobs.run_plain(tool, compute, wait_seconds)
+        except UsageError as exc:
             raise ToolError(str(exc)) from exc
         except SearchCancelled as exc:
             raise ToolError(f"search stopped: {exc}") from exc
 
-    def bounded(max_depth: int, max_states: int) -> dict[str, int]:
-        if not 1 <= max_depth <= 50:
-            raise ToolError("max_depth must be between 1 and 50")
-        if not 1 <= max_states <= 2_000_000:
-            raise ToolError("max_states must be between 1 and 2,000,000")
-        return {"max_depth": max_depth, "max_states": max_states}
-
     @server.tool(description="List the worlds in this store with their current handles.")
     def world_list() -> dict[str, Any]:
-        return {"worlds": store.list()}
+        return svc.world_list()
 
     @server.tool(description="Create an empty world and return its handle '<id>@<revision>'.")
     def world_new(title: str) -> dict[str, Any]:
-        return {"world": store.create(title)}
+        return svc.world_new(title)
 
     @server.tool(description=(
         "Append entries to a world. Pass the handle you last received; if the world changed since, "
@@ -178,107 +154,84 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
         "schema, constraint, rule, goal, retract (see the abacist-basics guide). Every claim needs evidence "
         f"({', '.join(EVIDENCE)}) and a source. Returns the new handle, plus warnings and contested fields."))
     def world_record(world: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
-        try:
-            new = store.append(world, entries)
-        except StaleRevision as exc:
-            raise ToolError(str(exc)) from exc
-        except (WorldError, UnknownWorld, ValueError) as exc:
-            raise ToolError(str(exc)) from exc
-        _, entries_now, built = open_world(new)
-        return {"world": new, "entries": len(entries_now), "warnings": built.warnings, "contested": built.contested}
+        return _tool_errors(lambda: svc.world_record(world, entries))
 
     @server.tool(description=(
         "Show a world: section 'summary' (counts, goals, actions, contested fields), 'claims' (facts with "
         "evidence and sources, optionally filtered by ref_prefix) or 'entries' (the raw ledger)."))
     def world_show(world: str, section: str = "summary", ref_prefix: str = "") -> dict[str, Any]:
-        handle, entries, built = open_world(world)
-        if section == "entries":
-            return {"world": handle, "entries": entries}
-        if section == "claims":
-            rows = [{"ref": r, **{k: v for k, v in s.items() if v not in (None, [])}}
-                    for r, s in sorted(built.support.items()) if r.startswith(ref_prefix)]
-            return {"world": handle, "facts": rows, "contested": built.contested}
-        if section != "summary":
-            raise ToolError("section must be 'summary', 'claims' or 'entries'")
-        by_evidence: dict[str, int] = {}
-        for s in built.support.values():
-            by_evidence[s["evidence"]] = by_evidence.get(s["evidence"], 0) + 1
-        return {
-            "world": handle,
-            "entries": len(entries),
-            "entities": {t: sorted(e.id for e in built.state.entities.values() if e.kind == t)
-                         for t in sorted({e.kind for e in built.state.entities.values()})},
-            "factsByEvidence": by_evidence,
-            "contested": built.contested,
-            "goals": {g.id: g.label for g in built.goals.values()},
-            "actions": len(built.actions),
-            "actors": sorted({a.actor for a in built.actions}),
-            "constraints": [c.id for c in built.constraints],
-            "warnings": built.warnings,
-        }
+        return _tool_errors(lambda: svc.world_show(world, section, ref_prefix))
 
     @server.tool(description=(
         "Can a goal be reached from the recorded facts, and how? `goal` is a goal id or "
         "{'when': [[ref, op, value], ...]}. The answer is yes / yes_if_facts / not_within_depth / no / "
         "undetermined, with the plan, the facts it rests on (weakest first) and its basis "
         "(observed / depends_on_reports / depends_on_assumptions / hypothetical). Missing and contested "
-        "facts are listed: they are the questions to answer next."))
-    def ask_reachable(world: str, goal: str | dict[str, Any], max_depth: int = 6, max_states: int = 20_000,
-                      require_proven: bool = False, without_actors: list[str] | None = None) -> dict[str, Any]:
-        handle, _, built = open_world(world)
-        out = search(reachable, built, goal, require_proven=require_proven, without_actors=without_actors or [],
-                     **bounded(max_depth, max_states))
-        return {"world": handle, **out}
+        "facts are listed: they are the questions to answer next." + WAIT_DOC))
+    async def ask_reachable(world: str, goal: str | dict[str, Any], max_depth: int = 6, max_states: int = 20_000,
+                            require_proven: bool = False, without_actors: list[str] | None = None,
+                            wait_seconds: float = 20) -> dict[str, Any]:
+        return await search("ask_reachable", lambda: svc.ask_reachable(
+            world, goal, max_depth, max_states, require_proven, without_actors), wait_seconds)
 
     @server.tool(description=(
         "Does the goal still come about if one actor does nothing? Re-plans with that actor's actions "
-        "removed and reports both answers."))
-    def ask_without(world: str, goal: str | dict[str, Any], actor: str, max_depth: int = 6,
-                    max_states: int = 20_000) -> dict[str, Any]:
-        handle, _, built = open_world(world)
-        out = search(without_actor, built, goal, actor, **bounded(max_depth, max_states))
-        return {"world": handle, **out}
+        "removed and reports both answers." + WAIT_DOC))
+    async def ask_without(world: str, goal: str | dict[str, Any], actor: str, max_depth: int = 6,
+                          max_states: int = 20_000, wait_seconds: float = 20) -> dict[str, Any]:
+        return await search("ask_without", lambda: svc.ask_without(world, goal, actor, max_depth, max_states),
+                            wait_seconds)
 
     @server.tool(description=(
         "What if some fields had other values? `changes` is [{'ref': ..., 'value': ...}]. Re-answers the "
-        "goals and reports which answers and constraints change. Nothing is recorded."))
-    def ask_what_if(world: str, changes: list[dict[str, Any]], goals: list[str | dict[str, Any]],
-                    max_depth: int = 6, max_states: int = 20_000) -> dict[str, Any]:
-        handle, entries, _ = open_world(world)
-        for c in changes:
-            if not isinstance(c, dict) or not isinstance(c.get("ref"), str) or "value" not in c:
-                raise ToolError("each change needs a string 'ref' and a 'value'")
-        out = search(what_if, entries, changes, goals, **bounded(max_depth, max_states))
-        return {"world": handle, **out}
+        "goals and reports which answers and constraints change. Nothing is recorded." + WAIT_DOC))
+    async def ask_what_if(world: str, changes: list[dict[str, Any]], goals: list[str | dict[str, Any]],
+                          max_depth: int = 6, max_states: int = 20_000, wait_seconds: float = 20) -> dict[str, Any]:
+        return await search("ask_what_if", lambda: svc.ask_what_if(world, changes, goals, max_depth, max_states),
+                            wait_seconds)
 
     @server.tool(description=(
         "Which constraints hold now, which are broken, and which cannot be judged because facts are "
         "missing or contested; each with the facts it rests on."))
     def check_constraints(world: str) -> dict[str, Any]:
-        handle, _, built = open_world(world)
-        return {"world": handle, **check_now(built)}
+        return _tool_errors(lambda: svc.check_constraints(world))
 
     @server.tool(description=(
         "Run every legal course of events for `horizon` steps (equal states merged) and count, per goal, "
         "the end states where it holds, fails, or cannot be judged. `concurrent=true` lets different actors "
-        "act in the same step. Reports whether the run was complete or truncated."))
-    def simulate(world: str, horizon: int = 3, concurrent: bool = False, without_actors: list[str] | None = None,
-                 max_branches: int = 2048, goals: list[str | dict[str, Any]] | None = None) -> dict[str, Any]:
-        handle, _, built = open_world(world)
-        if not 1 <= horizon <= 30 or not 1 <= max_branches <= 200_000:
-            raise ToolError("horizon must be 1..30 and max_branches 1..200,000")
-        out = search(simulate_summary, built, horizon=horizon, concurrent=concurrent,
-                     without_actors=without_actors or [], max_branches=max_branches, goals=goals)
-        return {"world": handle, **out}
+        "act in the same step. Reports whether the run was complete or truncated." + WAIT_DOC))
+    async def simulate(world: str, horizon: int = 3, concurrent: bool = False,
+                       without_actors: list[str] | None = None, max_branches: int = 2048,
+                       goals: list[str | dict[str, Any]] | None = None, wait_seconds: float = 20) -> dict[str, Any]:
+        return await search("simulate", lambda: svc.simulate(
+            world, horizon, concurrent, without_actors, max_branches, goals), wait_seconds)
+
+    @server.tool(description=(
+        "Follow a background search: a search tool that returned {'job': <id>} keeps running. Returns its "
+        "status (working / completed / failed / cancelled) and progress; when completed, 'result' holds the "
+        "answer exactly as the search tool would have returned it. Jobs end when this server stops."))
+    async def job_status(job: str) -> dict[str, Any]:
+        found = jobs.get(job, "job")
+        if found is None:
+            raise ToolError(f"no job {job!r}: it never existed here, expired an hour after it started, "
+                            "or the server was restarted")
+        return found.view_job()
+
+    @server.tool(description=(
+        "Stop a background search. It stops at its next step; job_status then shows 'cancelled'. "
+        "A job that already ended is left as it is."))
+    async def job_cancel(job: str) -> dict[str, Any]:
+        found = jobs.get(job, "job")
+        if found is None:
+            raise ToolError(f"no job {job!r}")
+        if found.status == "working":
+            found.stop("cancelled")
+        return found.view_job()
 
     @server.tool(description=(
         "Read a usage guide (for hosts without MCP skills support). topic 'index' lists the guides."))
     def abacist_guide(topic: str = "index") -> str:
-        if topic == "index":
-            return "\n".join(f"- {s.name}: {s.frontmatter['description']}" for s in skills.values())
-        if topic not in skills:
-            raise ToolError(f"no guide {topic!r}; available: {', '.join(skills)}")
-        return skills[topic].files["SKILL.md"].decode("utf-8")
+        return _tool_errors(lambda: svc.guide(topic))
 
     return server
 

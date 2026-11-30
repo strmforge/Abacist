@@ -1,29 +1,35 @@
-"""MCP Tasks extension ("io.modelcontextprotocol/tasks", protocol 2026-07-28) for Abacist.
+"""Background searches for the MCP server: plain-tool jobs for every client, and the MCP Tasks
+extension ("io.modelcontextprotocol/tasks", protocol 2026-07-28) for clients that support it.
 
-A search tool call that is still running after a short time budget is handed back to the
-client as a task, if the client declared the extension on that request. The client polls
-`tasks/get` until the task is terminal and may stop it with `tasks/cancel`. Calls that
-finish within the budget, and calls from clients without the extension, are answered
-directly as before.
+Both run on one registry (`Jobs`) and the same machinery:
 
-The search keeps running on its worker thread. Every search loop in the core passes a
-checkpoint (`core.search_guard`), which counts the work for the status message and stops the
-search with `SearchCancelled` once the task is cancelled, its time to live has run out, or
-the server is shutting down.
+- The search runs on a worker thread under `core.search_guard`. Every search loop passes a
+  checkpoint, which counts the work for the status message and stops the search with
+  `SearchCancelled` once the job is cancelled, its time to live has run out, or the server
+  is shutting down.
+- Plain jobs (any MCP client): a search tool still running after `wait_seconds` returns
+  `{"job": <id>, "status": "working", ...}` instead of its answer. The client polls the
+  ordinary tools `job_status` and `job_cancel`.
+- Tasks (clients that declared the extension on the call): a search still running after
+  `task_after` seconds becomes a task; the client polls `tasks/get` and may `tasks/cancel`.
+  The tool's `wait_seconds` does not apply then.
 
-Tasks live in memory, in this server process. They are lost when the server stops, which
-for a stdio server is when the client disconnects. Task ids are random (192 bits) and act as
-bearer tokens; there is no `tasks/list`.
+Jobs and tasks live in memory, in this server process, for an hour from creation. They are
+lost when the server stops, which for a stdio server is when the client disconnects. Ids are
+random (192 bits) and act as bearer tokens; nothing lists them.
 """
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+import anyio.to_thread
 import mcp_types
 from mcp.server.extension import Extension, MethodBinding
 from mcp.shared.exceptions import MCPError
@@ -32,6 +38,7 @@ from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 from pydantic import BaseModel
 
 from .core import SearchCancelled, search_guard
+from .service import UsageError
 
 TASKS_ID = "io.modelcontextprotocol/tasks"
 CLIENT_CAPABILITIES = "io.modelcontextprotocol/clientCapabilities"
@@ -40,6 +47,9 @@ INTERNAL_ERROR = -32603
 MISSING_CLIENT_CAPABILITY = -32021
 TERMINAL = frozenset({"completed", "failed", "cancelled"})
 KEEP_AFTER_END_S = 60.0
+
+# Set while a call runs as an MCP task: the tool then runs inline and never hands off a job.
+_IN_TASK: contextvars.ContextVar[bool] = contextvars.ContextVar("abacist_in_task", default=False)
 
 
 def _now_iso() -> str:
@@ -53,12 +63,20 @@ def declares_tasks(meta: Any) -> bool:
     return isinstance(extensions, dict) and TASKS_ID in extensions
 
 
-class Job:
-    """One task: a tool call running in the background."""
+def _error(code: int, message: str, data: Any = None) -> dict[str, Any]:
+    out: dict[str, Any] = {"code": code, "message": message}
+    if data is not None:
+        out["data"] = data
+    return out
 
-    def __init__(self, tool: str, ttl_ms: int, poll_ms: int):
+
+class Job:
+    """One search running in the background: a plain job ("job") or an MCP task ("task")."""
+
+    def __init__(self, tool: str, kind: str, ttl_ms: int, poll_ms: int):
         self.id = secrets.token_urlsafe(24)
         self.tool = tool
+        self.kind = kind
         self.ttl_ms = ttl_ms
         self.poll_ms = poll_ms
         self.created = time.monotonic()
@@ -66,7 +84,7 @@ class Job:
         self.status = "working"
         self.message = f"{tool}: started"
         self.work = 0
-        self.result: dict[str, Any] | None = None
+        self.result: Any = None
         self.error: dict[str, Any] | None = None
         self.stop_reason: str | None = None
         self.settled: float | None = None
@@ -78,7 +96,7 @@ class Job:
         self.work += n
         if self._stop.is_set():
             raise SearchCancelled(self.stop_reason or "stopped")
-        if time.monotonic() - self.created > self.ttl_ms / 1000:
+        if self.expired():
             self.stop("expired")
             raise SearchCancelled("expired")
 
@@ -91,7 +109,13 @@ class Job:
     def expired(self) -> bool:
         return time.monotonic() - self.created > self.ttl_ms / 1000
 
-    def settle(self, status: str, *, result: dict[str, Any] | None = None, error: dict[str, Any] | None = None,
+    def purgeable(self) -> bool:
+        # Kept for a minute after it ends even past its time to live, so that a client polling
+        # an expired job still sees why it failed.
+        return (self.settled is not None and self.expired()
+                and time.monotonic() - self.settled > KEEP_AFTER_END_S)
+
+    def settle(self, status: str, *, result: Any = None, error: dict[str, Any] | None = None,
                message: str | None = None) -> None:
         if self.status in TERMINAL:
             return
@@ -100,19 +124,15 @@ class Job:
         self.updated_at = _now_iso()
         self.settled = time.monotonic()
 
-    def purgeable(self) -> bool:
-        # Kept for a minute after it ends even past its time to live, so that a client polling
-        # an expired task still sees why it failed.
-        return (self.settled is not None and self.expired()
-                and time.monotonic() - self.settled > KEEP_AFTER_END_S)
-
-    def view(self) -> dict[str, Any]:
-        """The task as `tasks/get` reports it (a DetailedTask)."""
-        message = self.message
+    def _message(self) -> str:
         if self.status == "working":
             doing = "stopping" if self.stop_reason else "searching"
-            message = f"{self.tool}: {doing}, {self.work:,} search steps so far"
-        out: dict[str, Any] = {"taskId": self.id, "status": self.status, "statusMessage": message,
+            return f"{self.tool}: {doing}, {self.work:,} search steps so far"
+        return self.message
+
+    def view_task(self) -> dict[str, Any]:
+        """The task as `tasks/get` reports it (a DetailedTask)."""
+        out: dict[str, Any] = {"taskId": self.id, "status": self.status, "statusMessage": self._message(),
                                "createdAt": self.created_at, "lastUpdatedAt": self.updated_at,
                                "ttlMs": self.ttl_ms, "pollIntervalMs": self.poll_ms}
         if self.status == "completed":
@@ -120,6 +140,127 @@ class Job:
         elif self.status == "failed":
             out["error"] = self.error
         return out
+
+    def view_job(self) -> dict[str, Any]:
+        """The job as the `job_status` tool reports it."""
+        out: dict[str, Any] = {"job": self.id, "tool": self.tool, "status": self.status,
+                               "message": self._message(), "searchSteps": self.work,
+                               "startedAt": self.created_at, "updatedAt": self.updated_at}
+        if self.status == "working":
+            out["pollAfterSeconds"] = max(1, round(self.poll_ms / 1000))
+        elif self.status == "completed":
+            out["result"] = self.result
+        elif self.status == "failed":
+            out["error"] = (self.error or {}).get("message", "failed")
+        return out
+
+
+def _stopped(job: Job) -> bool:
+    """Settle a job whose search was stopped or whose runner ended abnormally. True if settled."""
+    runner = job.runner
+    assert runner is not None
+    if not runner.cancelled():
+        runner.exception()            # mark it retrieved: a stopped search ends with SearchCancelled
+    if runner.cancelled():
+        job.settle("failed", error=_error(INTERNAL_ERROR, "the server stopped before the search finished"),
+                   message=f"{job.tool}: stopped with the server")
+    elif job.stop_reason == "cancelled":
+        job.settle("cancelled", message=f"{job.tool}: cancelled after {job.work:,} search steps")
+    elif job.stop_reason is not None:
+        job.settle("failed", error=_error(INTERNAL_ERROR, f"the search was stopped: {job.stop_reason}"),
+                   message=f"{job.tool}: stopped ({job.stop_reason}) after {job.work:,} search steps")
+    else:
+        return False
+    return True
+
+
+class Jobs:
+    """Registry of background searches, shared by plain jobs and MCP tasks.
+
+    `ttl_ms` is how long a job lives from creation, `poll_ms` the suggested polling interval,
+    and `max_running` how many may run at once; beyond that, calls are answered directly.
+    """
+
+    def __init__(self, *, ttl_ms: int = 3_600_000, poll_ms: int = 1_000, max_running: int = 8):
+        self.ttl_ms = ttl_ms
+        self.poll_ms = poll_ms
+        self.max_running = max_running
+        self.jobs: dict[str, Job] = {}
+
+    def new(self, tool: str, kind: str) -> Job:
+        self.purge()
+        return Job(tool, kind, self.ttl_ms, self.poll_ms)
+
+    def purge(self) -> None:
+        for jid, job in list(self.jobs.items()):
+            if job.purgeable():
+                del self.jobs[jid]
+            elif job.expired() and job.status not in TERMINAL:
+                job.stop("expired")
+
+    def running(self) -> int:
+        return sum(1 for j in self.jobs.values() if j.status not in TERMINAL)
+
+    def get(self, job_id: str, kind: str) -> Job | None:
+        self.purge()
+        job = self.jobs.get(job_id)
+        return job if job is not None and job.kind == kind else None
+
+    def stop_all(self, reason: str = "the server is shutting down") -> None:
+        for job in self.jobs.values():
+            if job.status not in TERMINAL:
+                job.stop(reason)
+
+    async def start(self, job: Job, work: Callable[[], Any], wait: float | None) -> bool:
+        """Run `work` (a coroutine factory) for `job`; wait up to `wait` seconds (None: until done).
+
+        Returns True if it finished within the wait; otherwise the job is registered (so a
+        status request for its id resolves at once) and keeps running in the background.
+        """
+        async def run() -> Any:
+            with search_guard(job.guard):
+                return await work()
+
+        runner = asyncio.create_task(run())
+        job.runner = runner
+        try:
+            done, _ = await asyncio.wait({runner}, timeout=wait)
+            if not done and self.running() >= self.max_running:
+                done, _ = await asyncio.wait({runner})          # too many jobs: answer directly
+        except asyncio.CancelledError:
+            job.stop("the request was cancelled")
+            raise
+        if done:
+            return True
+        self.jobs[job.id] = job
+        return False
+
+    async def run_plain(self, tool: str, compute: Callable[[], dict[str, Any]], wait_seconds: float) -> dict[str, Any]:
+        """Run a search tool's computation, handing it off as a plain job after `wait_seconds`."""
+        if _IN_TASK.get():                                      # an MCP task already runs this call
+            return await anyio.to_thread.run_sync(compute)
+        job = self.new(tool, "job")
+        if await self.start(job, lambda: anyio.to_thread.run_sync(compute), max(wait_seconds, 0.05)):
+            return job.runner.result()                          # type: ignore[union-attr]
+        job.runner.add_done_callback(lambda _t: self._settle_plain(job))  # type: ignore[union-attr]
+        return {
+            "job": job.id, "tool": tool, "status": "working",
+            "message": f"{tool} is still searching after {wait_seconds:g} s and continues in the background",
+            "next": ("call job_status with this job id every few seconds until its status is completed, "
+                     "failed or cancelled; call job_cancel to stop the search"),
+        }
+
+    def _settle_plain(self, job: Job) -> None:
+        if _stopped(job):
+            return
+        exc = job.runner.exception()                            # type: ignore[union-attr]
+        if isinstance(exc, (UsageError, SearchCancelled)):
+            job.settle("failed", error=_error(INVALID_PARAMS, str(exc)), message=f"{job.tool}: failed")
+        elif exc is not None:
+            job.settle("failed", error=_error(INTERNAL_ERROR, "internal error"), message=f"{job.tool}: failed")
+        else:
+            job.settle("completed", result=job.runner.result(),  # type: ignore[union-attr]
+                       message=f"{job.tool}: finished after {job.work:,} search steps")
 
 
 class TaskIdParams(mcp_types.RequestParams):
@@ -129,13 +270,6 @@ class TaskIdParams(mcp_types.RequestParams):
 class UpdateTaskParams(mcp_types.RequestParams):
     task_id: str
     input_responses: dict[str, Any]
-
-
-def _error(code: int, message: str, data: Any = None) -> dict[str, Any]:
-    out: dict[str, Any] = {"code": code, "message": message}
-    if data is not None:
-        out["data"] = data
-    return out
 
 
 def _wire_result(result: Any, version: str) -> dict[str, Any]:
@@ -150,60 +284,29 @@ def _wire_result(result: Any, version: str) -> dict[str, Any]:
 
 
 class TasksExtension(Extension):
-    """Hands slow search calls back as tasks and serves tasks/get, tasks/update, tasks/cancel.
+    """Hands slow search calls back as MCP tasks and serves tasks/get, tasks/update, tasks/cancel.
 
-    `task_after` is how long (seconds) a call may run before it becomes a task, `ttl_ms` how
-    long a task lives from creation, `poll_ms` the suggested polling interval, and
-    `max_running` how many tasks may run at once; beyond that, calls are answered directly.
+    `task_after` is how long (seconds) a call may run before it becomes a task.
     """
 
     identifier = TASKS_ID
 
-    def __init__(self, tools: set[str], *, task_after: float = 2.0, ttl_ms: int = 3_600_000,
-                 poll_ms: int = 1_000, max_running: int = 8):
+    def __init__(self, jobs: Jobs, tools: set[str], *, task_after: float = 2.0):
+        self.registry = jobs
         self.tool_names = set(tools)
         self.task_after = task_after
-        self.ttl_ms = ttl_ms
-        self.poll_ms = poll_ms
-        self.max_running = max_running
-        self.jobs: dict[str, Job] = {}
-
-    # ------------------------------------------------------------ bookkeeping
-    def _purge(self) -> None:
-        for jid, job in list(self.jobs.items()):
-            if job.purgeable():
-                del self.jobs[jid]
-            elif job.expired() and job.status not in TERMINAL:
-                job.stop("expired")
-
-    def running(self) -> int:
-        return sum(1 for j in self.jobs.values() if j.status not in TERMINAL)
-
-    def stop_all(self, reason: str = "the server is shutting down") -> None:
-        for job in self.jobs.values():
-            if job.status not in TERMINAL:
-                job.stop(reason)
 
     def _finish(self, job: Job, version: str) -> None:
-        runner = job.runner
-        assert runner is not None
-        if runner.cancelled():
-            job.settle("failed", error=_error(INTERNAL_ERROR, "the server stopped before the search finished"),
-                       message=f"{job.tool}: stopped with the server")
+        if _stopped(job):
             return
-        exc = runner.exception()
-        if job.stop_reason == "cancelled":
-            job.settle("cancelled", message=f"{job.tool}: cancelled after {job.work:,} search steps")
-        elif job.stop_reason is not None:
-            job.settle("failed", error=_error(INTERNAL_ERROR, f"the search was stopped: {job.stop_reason}"),
-                       message=f"{job.tool}: stopped ({job.stop_reason}) after {job.work:,} search steps")
-        elif isinstance(exc, MCPError):
+        exc = job.runner.exception()                            # type: ignore[union-attr]
+        if isinstance(exc, MCPError):
             job.settle("failed", error=_error(exc.code, exc.message, exc.data), message=f"{job.tool}: failed")
         elif exc is not None:
             job.settle("failed", error=_error(INTERNAL_ERROR, "internal error"), message=f"{job.tool}: failed")
         else:
             try:
-                result = _wire_result(runner.result(), version)
+                result = _wire_result(job.runner.result(), version)  # type: ignore[union-attr]
             except Exception:  # noqa: BLE001 - reported to the client as a failed task
                 job.settle("failed", error=_error(INTERNAL_ERROR, "the tool returned a result that could not be delivered"),
                            message=f"{job.tool}: failed")
@@ -215,28 +318,16 @@ class TasksExtension(Extension):
         if (params.name not in self.tool_names or ctx.protocol_version not in MODERN_PROTOCOL_VERSIONS
                 or not declares_tasks(params.meta)):
             return await call_next(ctx)
-        self._purge()
-        job = Job(params.name, self.ttl_ms, self.poll_ms)
+        job = self.registry.new(params.name, "task")
 
-        async def run() -> Any:
-            with search_guard(job.guard):
-                return await call_next(ctx)
+        async def work() -> Any:
+            _IN_TASK.set(True)
+            return await call_next(ctx)
 
-        runner = asyncio.create_task(run())
-        job.runner = runner
-        try:
-            done, _ = await asyncio.wait({runner}, timeout=self.task_after)
-            if not done and self.running() >= self.max_running:
-                done, _ = await asyncio.wait({runner})          # too many tasks: answer directly
-        except asyncio.CancelledError:
-            job.stop("the request was cancelled")
-            raise
-        if done:
-            return runner.result()
-        # Registered before the reply, so a tasks/get for this id resolves at once.
-        self.jobs[job.id] = job
-        runner.add_done_callback(lambda _t: self._finish(job, ctx.protocol_version))
-        return {"resultType": "task", **{k: v for k, v in job.view().items() if k not in ("result", "error")}}
+        if await self.registry.start(job, work, self.task_after):
+            return job.runner.result()                          # type: ignore[union-attr]
+        job.runner.add_done_callback(lambda _t: self._finish(job, ctx.protocol_version))  # type: ignore[union-attr]
+        return {"resultType": "task", **{k: v for k, v in job.view_task().items() if k not in ("result", "error")}}
 
     # ------------------------------------------------------------ tasks/*
     def methods(self) -> list[MethodBinding]:
@@ -249,14 +340,13 @@ class TasksExtension(Extension):
         if not declares_tasks(params.meta):
             raise MCPError(MISSING_CLIENT_CAPABILITY, "this request did not declare the tasks extension",
                            {"requiredCapabilities": {"extensions": {TASKS_ID: {}}}})
-        self._purge()
-        job = self.jobs.get(params.task_id)
+        job = self.registry.get(params.task_id, "task")
         if job is None:
             raise MCPError(INVALID_PARAMS, "Failed to retrieve task: Task not found")
         return job
 
     async def _get(self, ctx: Any, params: TaskIdParams) -> dict[str, Any]:
-        return {"resultType": "complete", **self._lookup(params).view()}
+        return {"resultType": "complete", **self._lookup(params).view_task()}
 
     async def _update(self, ctx: Any, params: UpdateTaskParams) -> dict[str, Any]:
         # Abacist never asks for input during a task, so no key is ever outstanding and every

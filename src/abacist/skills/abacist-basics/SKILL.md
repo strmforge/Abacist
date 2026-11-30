@@ -68,6 +68,19 @@ so with a `closed` entry and the search you did:
 - `check_constraints(world)`: what holds now.
 - `simulate(world, horizon)`: every course of events for a few steps.
 
+### Long searches
+
+A search still running after `wait_seconds` (default 20) answers
+`{"job": <id>, "status": "working"}` instead and keeps running. Call `job_status(job)` every
+few seconds until the status is `completed` (the answer is under `result`), `failed` or
+`cancelled`; `job_cancel(job)` stops it, and `job_status` then shows that it stopped. Pass
+`wait_seconds: 0` to start a long search in the background at once. Hosts that support MCP
+tasks may handle this for you. Jobs end when the Abacist server stops.
+
+Without MCP, the `abacist` command does the same work (`abacist --help`): for example
+`abacist record <world> entries.json`, `abacist ask <world> <goal>`; it prints JSON, and
+`--max-seconds` limits a search.
+
 ## 5. Report honestly
 
 - `yes` with basis `observed`: you may state it as established, citing the plan.

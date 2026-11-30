@@ -1,6 +1,8 @@
 # Abacist
 
-A deterministic reasoning ledger for AI agents, usable as a Python library or an MCP server.
+A deterministic reasoning ledger for AI agents, usable as a Python library, a command-line
+tool or an MCP server. It calls no language model and works with any agent that can call MCP
+tools or run a command.
 
 Language models are good at proposing what might happen and poor at keeping track of what
 is actually known. Abacist does the second part. You record facts together with their
@@ -20,8 +22,8 @@ sight, so anyone could check the work.
 ## Install
 
 ```bash
-pip install abacist          # library only, no dependencies
-pip install "abacist[mcp]"   # adds the MCP server (uses the official MCP Python SDK)
+pip install abacist          # library and the `abacist` command, no dependencies
+pip install "abacist[mcp]"   # adds the MCP server `abacist-mcp` (uses the official MCP Python SDK)
 ```
 
 Python 3.10 or later. Until the first release, install from a clone with `pip install -e ".[mcp]"`.
@@ -101,29 +103,54 @@ abacist-mcp --root ./worlds
 ```
 
 It speaks MCP over stdio (protocol 2026-07-28, with fallback for older clients through the
-SDK) and exposes ten tools: `world_new`, `world_list`, `world_record`, `world_show`,
+SDK) and exposes twelve tools: `world_new`, `world_list`, `world_record`, `world_show`,
 `ask_reachable`, `ask_without`, `ask_what_if`, `check_constraints`, `simulate`,
-`abacist_guide`.
+`job_status`, `job_cancel`, `abacist_guide`. Everything works with plain tool calls, so any
+MCP client can use all of it; two MCP extensions improve it where the client supports them.
 
-Usage guides ship as skills through the MCP Skills extension
-(`io.modelcontextprotocol/skills`): `abacist-basics`, `abacist-code-changes`,
-`abacist-story-threads`, `abacist-decisions`. Hosts that support skills load only their names
-and descriptions until needed; other hosts can read them with `abacist_guide`.
+**Guides.** `abacist_guide` returns the usage guides: `abacist-basics`,
+`abacist-code-changes`, `abacist-story-threads`, `abacist-decisions`. They also ship as skills
+through the MCP Skills extension (`io.modelcontextprotocol/skills`), for hosts that load
+skills on demand.
 
-Searches can take a while. With the MCP Tasks extension (`io.modelcontextprotocol/tasks`),
-a search tool call (`ask_reachable`, `ask_without`, `ask_what_if`, `simulate`) that is still
-running after two seconds (`--task-after`) is handed back as a task, if the client declared
-the extension on that call; the client polls `tasks/get` and can stop the search with
-`tasks/cancel`. Shorter calls, and calls from clients without the extension, are answered
-directly. Tasks are kept in memory by the server process: they live an hour from creation
-and end with the server. A cancelled or expired search stops at its next step rather than
-running on in the background.
+**Long searches.** The search tools (`ask_reachable`, `ask_without`, `ask_what_if`,
+`simulate`) take `wait_seconds` (default 20). A search still running after that long returns
+`{"job": <id>, "status": "working"}` instead of its answer and keeps running in the
+background; `job_status` reports its progress and, when it has finished, the answer exactly
+as the tool would have returned it; `job_cancel` stops it. `wait_seconds: 0` starts a search
+in the background at once. Clients that declare the MCP Tasks extension
+(`io.modelcontextprotocol/tasks`) on the call get a search that runs past two seconds
+(`--task-after`) back as an MCP task instead, polled with `tasks/get`.
+
+Jobs and tasks are kept in memory by the server process. They live an hour from creation and
+end with the server: for a stdio server, when the client disconnects. A cancelled or expired
+search stops at its next step rather than running on in the background.
 
 Example client configuration (adjust to your host):
 
 ```json
 {"mcpServers": {"abacist": {"command": "abacist-mcp", "args": ["--root", "/path/to/worlds"]}}}
 ```
+
+## Command line
+
+For agents that can run commands but not connect to MCP servers, `abacist` offers the same
+operations and prints JSON (ASCII only, so any console can read it):
+
+```bash
+abacist --root ./worlds new "release"                    # {"world": "release-...@..."}
+abacist --root ./worlds record <handle> entries.json     # or "-" to read stdin
+abacist --root ./worlds ask <handle> migrated
+abacist --root ./worlds ask <handle> --when '[["entity.db.schema", "eq", 2]]'
+abacist --root ./worlds what-if <handle> --changes @changes.json --goals '["migrated"]'
+abacist --root ./worlds check <handle>
+abacist --root ./worlds simulate <handle> --horizon 3
+abacist guide abacist-basics
+```
+
+Arguments that take JSON accept the text itself or `@file`. Searches accept `--max-seconds`
+to stop after a time limit. Exit status: 0 on success, 1 when the request is refused (the JSON
+has `"error"`), 3 when a search was stopped by `--max-seconds`, 2 for a malformed command.
 
 ## Limits
 
@@ -132,7 +159,8 @@ Example client configuration (adjust to your host):
 - Search is exhaustive within a budget. It suits a handful of actors and a few steps at a
   time; large models come back `undetermined`.
 - It has no probabilities. Costs are what you give it.
-- Tasks do not survive a server restart, and a task never asks for input while it runs.
+- Background jobs and tasks do not survive a server restart, and never ask for input while
+  they run. The command line runs each search in the foreground.
 
 ## Development
 

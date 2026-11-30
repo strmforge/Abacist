@@ -23,6 +23,7 @@ classifiers = [
 mcp = ["mcp>=2.3,<3"]
 
 [project.scripts]
+abacist = "abacist.cli:main"
 abacist-mcp = "abacist.mcp_server:main"
 
 [project.urls]
