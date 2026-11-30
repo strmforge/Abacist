@@ -506,6 +506,129 @@ def check(state: WorldState, constraints: list[Constraint]) -> dict[str, Any]:
     }
 
 
+def _effect_refs(effects: list["StateEffect"]) -> tuple[set[str], set[str]]:
+    """References one firing writes, and references its effects read (a *_ref source, or the
+    target itself for add / add_ref / max_ref)."""
+    def key(ref: str) -> str:            # "var.x" and "x" name the same variable
+        return ref[4:] if ref.startswith("var.") else ref
+
+    writes: set[str] = set()
+    reads: set[str] = set()
+    for e in effects:
+        writes.add(key(e.ref))
+        if e.op in ("add", "add_ref", "max_ref"):
+            reads.add(key(e.ref))
+        if e.op in ("set_ref", "add_ref", "max_ref"):
+            reads.add(key(str(e.value)))
+    return writes, reads
+
+
+# Hops with at most this many firings are checked in every order (5! = 120 replays).
+_EXACT_ORDER_LIMIT = 5
+
+
+def _order_dependent_refs(pre: "WorldState", hop_effects: list[tuple[Any, Any, list["StateEffect"]]],
+                          actual: "WorldState") -> dict[str, set[int]]:
+    """References whose value after one hop depends on the order of the hop's firings.
+
+    Firings that share no reference commute, so the hop is split into groups of firings
+    connected by shared references (one writes what another writes or reads), and only orders
+    within a group are tried, the rest of the hop staying as it was: every order for a group of
+    up to `_EXACT_ORDER_LIMIT` firings; for a larger group, each swap of two interacting
+    firings and the group reversed. A difference that a later firing overwrites anyway is
+    therefore not reported. Sums of stable values commute and are not
+    reported; a sum or maximum over a source another firing changes in the same hop is. Returns
+    {reference key: indexes of the firings involved}.
+    """
+    def run(order: list[int]) -> "WorldState | None":
+        st = pre.clone()
+        try:
+            for i in order:
+                for eff in hop_effects[i][2]:
+                    eff.apply(st)
+        except Exception:  # noqa: BLE001 - an order that cannot even be applied differs
+            return None
+        return st
+
+    def differing(a: "WorldState | None", b: "WorldState | None", refs: set[str]) -> set[str]:
+        if a is None or b is None:
+            return set(refs)
+        return {r for r in refs if _resolve_ref(a, r) != _resolve_ref(b, r)}
+
+    touched = [_effect_refs(effs) for _, _, effs in hop_effects]
+    out: dict[str, set[int]] = {}
+    n = len(hop_effects)
+
+    def interact(i: int, j: int) -> bool:
+        wi, ri = touched[i]
+        wj, rj = touched[j]
+        return bool(wi & (wj | rj) or wj & ri)
+
+    # Firings that share no reference commute, so only orders within each group of firings
+    # connected by shared references can matter; the others keep their actual positions.
+    group_of = list(range(n))
+
+    def find(i: int) -> int:
+        while group_of[i] != i:
+            group_of[i] = group_of[group_of[i]]
+            i = group_of[i]
+        return i
+
+    for i in range(n):
+        for j in range(i + 1, n):
+            if interact(i, j):
+                group_of[find(i)] = find(j)
+    groups: dict[int, list[int]] = {}
+    for i in range(n):
+        groups.setdefault(find(i), []).append(i)
+
+    def record(refs: set[str], members: list[int]) -> None:
+        for ref in refs:
+            # the firings that write it, and those that write a source one of them reads
+            writers = {i for i in members if ref in touched[i][0]}
+            sources = set().union(*(touched[i][1] for i in writers)) - {ref}
+            feeders = {k for k in members if touched[k][0] & sources}
+            out.setdefault(ref, set()).update(writers | feeders or set(members))
+
+    identity = list(range(n))
+    for members in groups.values():
+        if len(members) < 2:
+            continue
+        group_writes = set().union(*(touched[i][0] for i in members))
+        if len(members) <= _EXACT_ORDER_LIMIT:
+            orders = itertools.permutations(members)
+        else:
+            swaps = []
+            for a in range(len(members)):
+                for b in range(a + 1, len(members)):
+                    if interact(members[a], members[b]):
+                        sw = list(members)
+                        sw[a], sw[b] = sw[b], sw[a]
+                        swaps.append(sw)
+            orders = swaps + [list(reversed(members))]
+        for arrangement in orders:
+            order = identity[:]
+            for pos, idx in zip(sorted(members), arrangement):
+                order[pos] = idx
+            record(differing(actual, run(order), group_writes), members)
+    return out
+    identity = list(range(n))
+    for i in range(n):
+        wi, ri = touched[i]
+        for j in range(i + 1, n):
+            wj, rj = touched[j]
+            if not (wi & (wj | rj) or wj & ri):
+                continue
+            swapped = identity[:]
+            swapped[i], swapped[j] = j, i
+            for ref in differing(actual, run(swapped), wi | wj):
+                out.setdefault(ref, set()).update((i, j))
+    for ref in differing(actual, run(identity[::-1]), all_writes):
+        writers = {i for i in range(n) if ref in touched[i][0]}
+        out.setdefault(ref, set()).update(writers or range(n))
+    return out
+
+
 def propagate(
     state: WorldState,
     prop_rules: list[PropagationRule],
@@ -549,12 +672,11 @@ def propagate(
             break
 
         # Same-hop write conflicts. Effects of one hop are applied in sorted (rule id, relation
-        # id) order, so when two firings leave different values on one reference the survivor
-        # depends only on identifier ordering. That ordering is kept for backward compatibility,
-        # but the conflict is reported (after the hop, from the values actually written).
-        # Writes are grouped per firing (rule, relation): the effects of one firing are an
-        # ordered sequence chosen by the rule's author (e.g. "reset to 0, then add 1") and are
-        # never a conflict on their own.
+        # id) order. A conflict is a reference whose value after the hop would differ if the
+        # firings ran in another order: then the result depends only on identifier ordering. The
+        # order is kept for backward compatibility; the conflict is reported (see
+        # `_order_dependent_refs`). The effects of one firing are an ordered sequence chosen by
+        # the rule's author (e.g. "reset to 0, then add 1") and are never a conflict on their own.
         writes_by_ref: dict[str, dict[tuple[str, str], list[tuple[str, Any]]]] = {}
         for rule, rel, bound_effs in hop_effects:
             for eff in bound_effs:
@@ -562,6 +684,7 @@ def propagate(
                 writes_by_ref.setdefault(ref_key, {}).setdefault((rule.id, rel.id), []).append((eff.op, eff.value))
 
         # Apply synchronously per hop so hop number strictly equals causal depth!
+        pre_hop = cur.clone() if len(hop_effects) > 1 else None
         any_state_change = False
         written: dict[str, dict[tuple[str, str], Any]] = {}
         for rule, rel, bound_effs in hop_effects:
@@ -588,34 +711,22 @@ def propagate(
                 "stateChanged": changed,
             })
 
-        # A conflict: at least two firings of this hop left different values on one reference, so
-        # the survivor depends only on identifier order. Values, not write expressions, are compared:
-        # two expressions may write the same value, and one expression may write different values
-        # when an earlier firing changed what it reads. Sums and maxima do not depend on order.
-        for ref_key in sorted(writes_by_ref):
-            firings = writes_by_ref[ref_key]
-            if len(firings) < 2:
-                continue
-            ops = {op for seq in firings.values() for op, _ in seq}
-            if ops <= {"add", "add_ref"} or ops == {"max_ref"}:
-                continue
-            left = written.get(ref_key, {})
-            distinct_values = {
-                json.dumps(v, sort_keys=True, ensure_ascii=False, default=_canonical_json_default)
-                for v in left.values()
-            }
-            if len(distinct_values) < 2:
-                continue
-            write_conflicts.append({
-                "hop": hop,
-                "ref": ref_key,
-                "writers": [
-                    {"ruleId": rid, "relationId": relid, "op": op, "value": val, "wrote": left.get((rid, relid))}
-                    for (rid, relid), seq in firings.items()
-                    for op, val in seq
-                ],
-                "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
-            })
+        if pre_hop is not None:
+            labels = [f"{rule.id}@{rel.id}" for rule, rel, _ in hop_effects]
+            for ref_key, involved in sorted(_order_dependent_refs(pre_hop, hop_effects, cur).items()):
+                firings = writes_by_ref.get(ref_key, {})
+                left = written.get(ref_key, {})
+                write_conflicts.append({
+                    "hop": hop,
+                    "ref": ref_key,
+                    "writers": [
+                        {"ruleId": rid, "relationId": relid, "op": op, "value": val, "wrote": left.get((rid, relid))}
+                        for (rid, relid), seq in firings.items()
+                        for op, val in seq
+                    ],
+                    "orderSensitiveFirings": [labels[i] for i in sorted(involved)],
+                    "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
+                })
 
         if not any_state_change:
             break
@@ -1119,19 +1230,20 @@ def counterfactual(
 
     goal_delta = None
     if goal is not None:
-        def _reaches(b: dict[str, Any]) -> bool:
-            # As `plan` judges a path: the goal holds, no final hard constraint is violated and no
-            # path invariant was broken on the way (pending facts do not disqualify a path).
-            return (goal.is_satisfied(b["finalState"]) and bool(b["hardConstraintsOk"])
-                    and bool(b.get("pathInvariantsOk", True)))
+        # Reachable means what `plan` means: within `horizon` steps (the goal may be met at any
+        # step, or already at step 0), no final hard constraint violated, no path invariant broken.
+        def _reach(st: WorldState) -> dict[str, Any]:
+            return plan(st, goal, actions, prop_rules, constraints, max_depth=horizon, max_states=200_000)
 
-        base_sat = [b["actionPath"] for b in base_sim["branches"] if _reaches(b)]
-        alt_sat = [b["actionPath"] for b in alt_sim["branches"] if _reaches(b)]
+        pb, pa = _reach(initial_state), _reach(alt_state)
+        determined = "undetermined_truncated" not in (pb["reachabilityStatus"], pa["reachabilityStatus"])
         goal_delta = {
             "goalId": goal.id,
-            "baselineReachableGoalPaths": base_sat,
-            "counterfactualReachableGoalPaths": alt_sat,
-            "flipsReachability": (len(base_sat) > 0) != (len(alt_sat) > 0),
+            "baselineReachableGoalPaths": [p["actionPath"] for p in pb["plans"]],
+            "counterfactualReachableGoalPaths": [p["actionPath"] for p in pa["plans"]],
+            "baselineReachability": pb["reachabilityStatus"],
+            "counterfactualReachability": pa["reachabilityStatus"],
+            "flipsReachability": (pb["reachable"] != pa["reachable"]) if determined else None,
         }
 
     return {

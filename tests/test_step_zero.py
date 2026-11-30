@@ -126,6 +126,58 @@ class TestStepZeroIsShared(unittest.TestCase):
         expected = [{"ref": "entity.b.ready", "recorded": True, "derived": False}]
         self.assertEqual(out["overwrites"], (expected,) * 4)
 
+    def test_an_overwritten_relation_attribute_is_reported_too(self):
+        w = world()
+        w.relations["ab"].attrs["checked"] = False
+        settle = PropagationRule("check", "check", "feeds", source_conditions=[P("entity.{src}.approved", "eq", True)],
+                                 effects=[E("rel.{rel}.checked", "set", True)], settle=True)
+        out = outcomes(w, DEPLOYED, [NOOP, DEPLOY], [settle])
+        expected = [{"ref": "rel.ab.checked", "recorded": False, "derived": True}]
+        self.assertEqual(out["overwrites"], (expected,) * 4)
+
+    def test_a_step_zero_write_conflict_is_reported_whatever_the_rule_order(self):
+        # Two settling rules write opposite values to one attribute; which one wins depends only on
+        # rule ids, so every entry point must say so, even when nothing recorded was overwritten.
+        for ids in (("r_false", "r_true"), ("r_true", "r_false")):
+            rules = [PropagationRule(rid, rid, "feeds", effects=[E("rel.{rel}.checked", "set", rid == "r_true")],
+                                     settle=True) for rid in ids]
+            w = world()
+            goal = Goal("checked", "checked", [P("rel.ab.checked", "eq", True)])
+            p = plan(w, goal, [NOOP], rules, [], max_depth=1)
+            s = simulate(w, [NOOP], rules, [], horizon=1)
+            cp = plan_concurrent(w, goal, [NOOP], rules, [], max_ticks=1)
+            cs = simulate_concurrent(w, [NOOP], rules, [], horizon=1)
+            with self.subTest(order=ids):
+                for res in (p, s, cp, cs):
+                    self.assertEqual(len(res["initialWriteConflicts"]), 1)
+                    self.assertEqual(res["initialWriteConflicts"][0]["ref"], "rel.ab.checked")
+                self.assertGreaterEqual(s["propagationWriteConflictCount"], 1)
+
+    def test_a_small_weight_change_is_an_overwrite_and_a_changed_outcome(self):
+        w = world()
+        w.relations["ab"].weight = 1.00001
+        settle = PropagationRule("w", "w", "feeds", effects=[E("rel.{rel}.weight", "set", 1.00002)], settle=True)
+        out = outcomes(w, DEPLOYED, [NOOP, DEPLOY], [settle])
+        expected = [{"ref": "rel.ab.weight", "recorded": 1.00001, "derived": 1.00002}]
+        self.assertEqual(out["overwrites"], (expected,) * 4)
+        heavy = Goal("heavy", "weight above 1.000015", [P("rel.ab.weight", "gt", 1.000015)])
+        cf = counterfactual(world(), E("rel.ab.weight", "set", 1.00002), [NOOP], [], [], goal=heavy, horizon=1)
+        self.assertTrue(cf["goalDelta"]["flipsReachability"])
+        self.assertIn("rel.ab.weight", [d["ref"] for d in cf["stateDiffs"]])
+        self.assertTrue(cf["changedOutcome"])
+
+    def test_a_rule_that_depends_on_a_small_weight_change_still_fires(self):
+        w = world()
+        w.relations["ab"].weight = 0.12341
+        rules = [
+            PropagationRule("a_raise", "raise", "feeds", effects=[E("rel.{rel}.weight", "set", 0.12344)], settle=True),
+            PropagationRule("b_flag", "flag", "feeds", relation_conditions=[P("rel.{rel}.weight", "gt", 0.12342)],
+                            effects=[E("entity.{dst}.flagged", "set", True)], settle=True),
+        ]
+        start = settle_initial(w, rules)
+        self.assertTrue(start["finalState"].entities["b"].attrs.get("flagged"))
+        self.assertEqual(start["hopCount"], 2)
+
     def test_an_accumulating_rule_cannot_settle(self):
         with self.assertRaises(ValueError):
             plan(world(), DEPLOYED, [NOOP], [rule(E("count", "add", 1), settle=True)], [], max_depth=1)
@@ -205,13 +257,35 @@ class TestConflictsAndCounterfactualJudgeLikeThePlanner(unittest.TestCase):
                  PropagationRule("r_ref", "ref", "feeds", effects=[E("out", "set_ref", "var.one")])]
         self.assertEqual(propagate(self.two_feeds(), rules)["writeConflicts"], [])
 
-    def test_one_expression_that_writes_different_values_conflicts(self):
-        # Each firing first bumps src, then copies it: the two firings write 1 and then 2 to out.
+    def test_identical_firings_do_not_conflict(self):
+        # The same rule on two relations: any order gives the same result, so there is no conflict.
         rule = PropagationRule("bump_copy", "bump", "feeds",
                                effects=[E("src", "add", 1), E("out", "set_ref", "var.src")])
-        conflicts = propagate(self.two_feeds(), [rule])["writeConflicts"]
-        self.assertEqual([c["ref"] for c in conflicts], ["out"])           # src only sums: no conflict
-        self.assertEqual(sorted(w["wrote"] for w in conflicts[0]["writers"] if w["op"] == "set_ref"), [1.0, 2.0])
+        self.assertEqual(propagate(self.two_feeds(), [rule])["writeConflicts"], [])
+
+    def test_a_copy_whose_result_depends_on_rule_order_conflicts(self):
+        # Each rule sets its own source, then copies it: whichever runs last decides out.
+        rules = [PropagationRule("r1", "r1", "feeds", effects=[E("src", "set", 1), E("out", "set_ref", "var.src")]),
+                 PropagationRule("r2", "r2", "feeds", effects=[E("src", "set", 2), E("out", "set_ref", "var.src")])]
+        w = WorldState(entities={"a": Entity("a", "n"), "b": Entity("b", "n")},
+                       relations={"ab": Relation("ab", "a", "b", "feeds")}, vars={"src": 0})
+        self.assertEqual({c["ref"] for c in propagate(w, rules)["writeConflicts"]}, {"src", "out"})
+
+    def test_a_max_or_sum_over_a_source_changed_in_the_same_hop_conflicts(self):
+        for op in ("max_ref", "add_ref"):
+            rules = [PropagationRule("a_raise", "raise", "feeds", effects=[E("src", "set", 2)]),
+                     PropagationRule("b_read", "read", "feeds", effects=[E("out", op, "var.src")])]
+            w = WorldState(entities={"a": Entity("a", "n"), "b": Entity("b", "n")},
+                           relations={"ab": Relation("ab", "a", "b", "feeds")}, vars={"src": 1, "out": 0})
+            with self.subTest(op=op):
+                conflicts = propagate(w, rules)["writeConflicts"]
+                self.assertEqual([c["ref"] for c in conflicts], ["out"])
+                self.assertEqual(conflicts[0]["orderSensitiveFirings"], ["a_raise@ab", "b_read@ab"])
+                # Stable sources commute: no conflict.
+                stable = [PropagationRule("a_add", "a", "feeds", effects=[E("out", op, "var.one")]),
+                          PropagationRule("b_add", "b", "feeds", effects=[E("out", op, "var.one")])]
+                w2 = WorldState(entities=w.entities, relations=w.relations, vars={"one": 1, "out": 0})
+                self.assertEqual(propagate(w2, stable)["writeConflicts"], [])
 
     def test_a_counterfactual_does_not_count_a_path_that_breaks_a_hard_constraint(self):
         finish = Action("finish", "finish", "op", effects=[E("done", "set", True)])
@@ -233,6 +307,49 @@ class TestConflictsAndCounterfactualJudgeLikeThePlanner(unittest.TestCase):
                              include_idle_branch=False)
         self.assertEqual(cf2["goalDelta"]["baselineReachableGoalPaths"], [])
         self.assertFalse(cf2["goalDelta"]["flipsReachability"])
+
+
+class TestOrderAndCounterfactualBoundaries(unittest.TestCase):
+    """Order-sensitive sums and maxima are conflicts; a counterfactual counts goals met before
+    the last step."""
+
+    T0 = P("clock.tick", "eq", 0)
+    DONE = P("done", "eq", True)
+
+    def world(self, **fields):
+        return WorldState(entities={"a": Entity("a", "node"), "b": Entity("b", "node")},
+                          relations={"ab": Relation("ab", "a", "b", "feeds")}, vars={"done": False, **fields})
+
+    def settle(self, rid, ref, value, op="set", preds=()):
+        return PropagationRule(rid, rid, "feeds", source_conditions=[self.T0, *preds], effects=[E(ref, op, value)],
+                               settle=True)
+
+    def test_order_sensitive_max_and_sum_are_conflicts_at_the_start_and_in_steps(self):
+        for setter in ("a_set", "z_set"):
+            rules = [self.settle(setter, "src", 2), self.settle("m_read", "score", "var.src", op="max_ref"),
+                     self.settle("n_floor", "score", "var.floor", op="max_ref")]
+            settled = settle_initial(self.world(src=0, floor=1, score=0), rules)
+            with self.subTest(setter=setter):
+                self.assertIn("score", [c["ref"] for c in settled["writeConflicts"]])
+            step = propagate(self.world(src=0, total=0), [
+                PropagationRule(setter, setter, "feeds", effects=[E("src", "set", 2)]),
+                PropagationRule("m_ref", "m_ref", "feeds", effects=[E("total", "add_ref", "var.src")]),
+                PropagationRule("n_fixed", "n_fixed", "feeds", effects=[E("total", "add", 1)])])
+            with self.subTest(setter=setter, where="step"):
+                self.assertIn("total", [c["ref"] for c in step["writeConflicts"]])
+
+    def test_a_counterfactual_counts_a_goal_met_before_the_last_step(self):
+        go = Action("go", "go", "op", [P("ready", "eq", True)], [E("done", "set", True)])
+        undo = Action("undo", "undo", "op", effects=[E("done", "set", False)], repeatable=True)
+        goal = Goal("done", "done", [self.DONE])
+        cf = counterfactual(self.world(ready=True), E("ready", "set", False), [go, undo], [], [], goal=goal,
+                            horizon=2, include_idle_branch=False)
+        self.assertTrue(cf["goalDelta"]["flipsReachability"])
+        self.assertTrue(cf["changedOutcome"])
+        # Already met at step 0 before the intervention, not after it.
+        cf0 = counterfactual(self.world(done=True), E("done", "set", False), [undo], [], [], goal=goal, horizon=1,
+                             include_idle_branch=False)
+        self.assertTrue(cf0["goalDelta"]["flipsReachability"])
 
 
 def _with(state: WorldState, **vars) -> WorldState:

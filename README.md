@@ -79,8 +79,8 @@ a reaction and does not run on the recorded state, so an action can still come f
 marked `"settle": true` is a standing derivation (it may only assign values): it already
 holds in the recorded state, so it is also applied once before the first step. The planner,
 the simulator and `check_constraints` all start from that same state. If a settling rule
-replaces a recorded value, the answer lists it under `startOverwrites`; if two settling rules
-write different values to one field, under `startWriteConflicts`.
+replaces a recorded value, the answer lists it under `startOverwrites`; if a field's value
+depends on the order in which settling rules run, under `startWriteConflicts`.
 
 Facts that rules read and that can affect the plan, the goal or a hard constraint count
 toward the basis whether or not the rule fired, and a recorded fact counts even when some

@@ -428,6 +428,22 @@ class TestQuestions(unittest.TestCase):
         refs = {c["ref"] for c in check_now(build(same_expression))["startWriteConflicts"]}
         self.assertEqual(refs, {"src", "out"})
 
+    def test_an_order_sensitive_max_at_the_start_is_a_conflict_whatever_the_rule_ids(self) -> None:
+        # One settling rule raises the source, another takes the maximum of it: which runs first
+        # decides out (1 or 2), and with it a constraint out > 1.5.
+        for raiser in ("a_raise", "z_raise"):
+            w = self._ready_world() + [
+                claim("c-src", "var.src", 1, "observed", "config"),
+                claim("c-out", "var.out", 0, "observed", "config"),
+                {"kind": "rule", "id": raiser, "relation_type": "feeds", "settle": True,
+                 "effects": [["var.src", "set", 2]]},
+                {"kind": "rule", "id": "m_read", "relation_type": "feeds", "settle": True,
+                 "effects": [["var.out", "max_ref", "var.src"]]},
+                {"kind": "constraint", "id": "high", "when": [["var.out", "gt", 1.5]]},
+            ]
+            with self.subTest(raiser=raiser):
+                self.assertIn("out", [c["ref"] for c in check_now(build(w))["startWriteConflicts"]])
+
     def test_a_settling_rule_that_contradicts_the_record_is_reported(self) -> None:
         w = self._ready_world() + [
             claim("c-ready", "entity.b.ready", False, "observed", "status page says not ready"),

@@ -346,8 +346,8 @@ def _start_findings(overwrites: list[dict[str, Any]] | None, conflicts: list[dic
 _START_NOTES = {
     "startOverwrites": ("a rule marked settle replaced recorded values at the start (see startOverwrites): the "
                         "record and the rule disagree; check which one is right"),
-    "startWriteConflicts": ("rules marked settle wrote different values to the same field at the start (see "
-                            "startWriteConflicts); which one wins depends only on rule ids, so fix the rules"),
+    "startWriteConflicts": ("at the start, the value of a field depends on the order in which rules marked "
+                            "settle run (see startWriteConflicts), i.e. only on rule ids; fix the rules"),
 }
 
 

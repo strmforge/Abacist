@@ -66,8 +66,8 @@ so with a `closed` entry and the search you did:
   the guard is missing when trouble starts, the system fails"). Add `"settle": true` for a
   standing derivation that is already true of the recorded facts ("an approved request is
   ready"); such a rule may only assign values (set, set_ref, max_ref), never add. Answers list
-  `startOverwrites` (a settle rule changed a recorded value) and `startWriteConflicts` (two
-  settle rules disagree): resolve those before relying on the answer.
+  `startOverwrites` (a settle rule changed a recorded value) and `startWriteConflicts` (the
+  result depends on which settle rule runs first): resolve those before relying on the answer.
 
 ## 4. Ask
 
