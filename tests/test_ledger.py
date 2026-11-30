@@ -211,6 +211,94 @@ class TestQuestions(unittest.TestCase):
         self.assertEqual(row["basis"], "depends_on_assumptions")
         self.assertIn("entity.lead.approved", [f["ref"] for f in row["facts"]])
 
+    def test_a_rule_that_could_overwrite_a_fact_does_not_hide_it(self) -> None:
+        # A rule that never fires (its relation is off, or its condition fails) but could write
+        # the approval must not make the recorded, assumed approval disappear from the basis.
+        base = self._rule_world()
+        base.insert(0, {"kind": "entity", "id": "boss", "type": "person"})
+        variants = {
+            "inactive relation": [
+                {"kind": "relation", "id": "r9", "source": "boss", "target": "lead", "type": "delegates", "active": False},
+                {"kind": "rule", "id": "delegate", "relation_type": "delegates",
+                 "effects": [["entity.{dst}.approved", "set", True]]}],
+            "condition fails": [
+                claim("c-away", "entity.boss.away", False, "observed", "boss is in the office today"),
+                {"kind": "relation", "id": "r9", "source": "boss", "target": "lead", "type": "delegates"},
+                {"kind": "rule", "id": "delegate", "relation_type": "delegates",
+                 "source_when": [["entity.{src}.away", "eq", True]], "effects": [["entity.{dst}.approved", "set", True]]}],
+        }
+        for name, extra in variants.items():
+            with self.subTest(name):
+                w = build(base + extra)
+                r = reachable(w, "accepted", max_depth=1)
+                self.assertEqual(r["answer"], "yes")
+                self.assertEqual(r["basis"], "depends_on_assumptions")
+                self.assertEqual(r["dependsOn"][0]["ref"], "entity.lead.approved")
+                row = next(x for x in check_now(w)["constraints"] if x["constraint"] == "accepted_means_approved")
+                self.assertIn("entity.lead.approved", [f["ref"] for f in row["facts"]])
+                without = [e for e in base + extra if e["id"] != "c-approved"]
+                self.assertEqual(reachable(build(without), "accepted", max_depth=1)["answer"], "not_within_depth")
+
+    def test_a_dormant_writer_does_not_excuse_an_unrecorded_field(self) -> None:
+        w = self._rule_world() + [
+            {"kind": "rule", "id": "veto", "relation_type": "approves",
+             "source_when": [["entity.{src}.vetoed", "eq", True]], "effects": [["entity.{dst}.blocked", "set", True]]},
+            {"kind": "action", "id": "fast_track", "pre": [["entity.req.blocked", "missing"]],
+             "effects": [["entity.req.fast", "set", True]]},
+            {"kind": "goal", "id": "fast", "when": [["entity.req.fast", "eq", True]]},
+            {"kind": "relation", "id": "r9", "source": "req", "target": "lead", "type": "escalates", "active": False},
+            {"kind": "rule", "id": "auto_veto", "relation_type": "escalates",
+             "effects": [["entity.{dst}.vetoed", "set", True]]},
+        ]
+        r = reachable(build(w), "fast", max_depth=1)
+        vetoed = next(f for f in r["dependsOn"] if f["ref"] == "entity.lead.vetoed")
+        self.assertEqual(vetoed["evidence"], "absent")
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+
+    def _chain_world(self):
+        return [
+            {"kind": "entity", "id": "a", "type": "node"},
+            {"kind": "entity", "id": "b", "type": "node"},
+            {"kind": "entity", "id": "c", "type": "node"},
+            {"kind": "relation", "id": "ab", "source": "a", "target": "b", "type": "feeds"},
+            {"kind": "relation", "id": "bc", "source": "b", "target": "c", "type": "feeds"},
+            claim("c-a", "entity.a.on", True, "observed", "status page shows a on"),
+            {"kind": "rule", "id": "pass_on", "relation_type": "feeds",
+             "source_when": [["entity.{src}.on", "eq", True]], "effects": [["entity.{dst}.on", "set", True]]},
+            {"kind": "action", "id": "poke", "effects": [["var.poked", "set", True]]},
+            {"kind": "goal", "id": "c_on", "when": [["entity.c.on", "eq", True], ["var.poked", "eq", True]]},
+        ]
+
+    def test_a_value_one_rule_feeds_another_is_derived_not_assumed(self) -> None:
+        r = reachable(build(self._chain_world()), "c_on", max_depth=1)
+        self.assertEqual(r["answer"], "yes")
+        self.assertEqual(r["basis"], "observed")
+        self.assertEqual([f["ref"] for f in r["dependsOn"]], ["entity.a.on"])
+        self.assertEqual([d["ref"] for d in r["derived"]], ["entity.b.on", "entity.c.on"])
+
+    def test_an_explicit_absence_test_counts_even_if_a_rule_fills_the_field(self) -> None:
+        w = self._chain_world() + [
+            {"kind": "rule", "id": "notice_gap", "relation_type": "feeds",
+             "target_when": [["entity.{dst}.on", "missing"]], "effects": [["entity.{dst}.gap_seen", "set", True]]},
+            {"kind": "goal", "id": "gap", "when": [["entity.b.gap_seen", "eq", True], ["var.poked", "eq", True]]},
+        ]
+        r = reachable(build(w), "gap", max_depth=1)
+        self.assertEqual(r["answer"], "yes")
+        b_on = next(f for f in r["dependsOn"] if f["ref"] == "entity.b.on")
+        self.assertEqual(b_on["evidence"], "absent")
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+
+    def test_conditions_of_a_rule_on_an_inactive_relation_are_not_facts(self) -> None:
+        w = self._chain_world() + [
+            claim("c-x", "entity.a.trusted", True, "assumed", "nobody checked"),
+            {"kind": "relation", "id": "ca", "source": "c", "target": "a", "type": "backs", "active": False},
+            {"kind": "rule", "id": "backfill", "relation_type": "backs",
+             "target_when": [["entity.{dst}.trusted", "eq", True]], "effects": [["entity.{src}.on", "set", True]]},
+        ]
+        r = reachable(build(w), "c_on", max_depth=1)
+        self.assertEqual(r["basis"], "observed")
+        self.assertNotIn("entity.a.trusted", [f["ref"] for f in r["dependsOn"]])
+
     def test_budget_cut_is_undetermined(self) -> None:
         r = reachable(build(migration_world()), "migrated", max_states=1)
         self.assertEqual(r["answer"], "undetermined")

@@ -73,8 +73,11 @@ a decision with unknown facts.
 | `hypothetical` | the answer uses a what-if value |
 
 Facts read by propagation rules that can affect the plan, the goal or a hard constraint count
-toward the basis whether or not the rule fired; values the rules produce are listed under
-`derived`.
+toward the basis whether or not the rule fired, and a recorded fact counts even when some
+rule could overwrite it. A field nobody recorded is flagged when a rule tests it, unless a
+rule actually filled it during that run; an `exists` or `missing` test always counts. A rule
+whose relation stayed inactive was never tested, so only that relation's `active` field
+matters. Values the rules actually produced are listed under `derived`.
 
 ## The ledger
 

@@ -123,12 +123,11 @@ def _rule_bindings(built: Built) -> list[dict[str, Any]]:
     return out
 
 
-def _relevant_rules(built: Built, read_refs: set[str]) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+def _relevant_rules(built: Built, read_refs: set[str]) -> list[dict[str, Any]]:
     """Rule bindings that can write anything in `read_refs`, closed under chaining.
 
     A binding counts whether or not it fired: a rule that did not fire may have been held
-    back by a fact, and that fact matters just as much. Returns the bindings and, for each
-    ref they write that is read, the rules that can produce it.
+    back by a fact, and that fact matters just as much.
     """
     bindings = _rule_bindings(built)
     wanted = set(read_refs)
@@ -145,15 +144,71 @@ def _relevant_rules(built: Built, read_refs: set[str]) -> tuple[list[dict[str, A
                     wanted.add(r)
                     changed = True
             changed = True
-    producers: dict[str, list[str]] = {}
-    for b in chosen:
-        for w in b["writes"]:
-            if w in wanted:
-                producers.setdefault(w, [])
-                label = f"{b['rule']}@{b['relation']}"
-                if label not in producers[w]:
-                    producers[w].append(label)
-    return chosen, producers
+    return chosen
+
+
+def _recorded(built: Built) -> set[str]:
+    """Refs with a value in the ledger: claimed, closed-world default, or contested."""
+    return set(built.support) | {c["ref"] for c in built.contested}
+
+
+def _rule_writes(prop: dict[str, Any], writes_of: dict[tuple[str, str], list[str]],
+                 only: set[tuple[str, str]] | None = None) -> dict[str, list[str]]:
+    """Refs written by the rule firings of one propagation run, with the firings that wrote them."""
+    out: dict[str, list[str]] = {}
+    for ev in prop["events"]:
+        key = (ev["ruleId"], ev["relationId"])
+        if only is not None and key not in only:
+            continue
+        for w in writes_of.get(key, []):
+            label = f"{key[0]}@{key[1]}"
+            if label not in out.setdefault(w, []):
+                out[w].append(label)
+    return out
+
+
+def _rule_reads_seen(bindings: list[dict[str, Any]], prop: dict[str, Any], before: Any,
+                     writes_of: dict[tuple[str, str], list[str]], recorded: set[str]) -> list[tuple[str, str]]:
+    """Reads by the given rule bindings, during one propagation run, that saw a value from
+    before the run: the facts the run's outcome rests on.
+
+    Decided from what the rules actually did, not from what they could write:
+    - a rule whose relation was inactive before and after the run was never tested; only
+      that relation's `active` field matters;
+    - a recorded value is counted whenever a rule tests it, even if a rule may overwrite it;
+    - `exists` and `missing` test absence itself, so they always count;
+    - any other test of an unrecorded field fails while the field is empty; if a rule filled
+      it during the run, the empty start only delayed the test, so it is not counted;
+    - a value an effect reads counts only if that rule fired and no earlier hop produced it.
+    `before` is the state the run started from. Returns (ref, op) with op in exists, missing, rule.
+    """
+    after = prop["finalState"]
+    fired: dict[tuple[str, str], int] = {}
+    first_write: dict[str, int] = {}
+    for ev in prop["events"]:
+        key = (ev["ruleId"], ev["relationId"])
+        fired.setdefault(key, ev["hop"])
+        for w in writes_of.get(key, []):
+            first_write[w] = min(first_write.get(w, ev["hop"]), ev["hop"])
+    out: list[tuple[str, str]] = []
+    for b in bindings:
+        hop = fired.get((b["rule"], b["relation"]))
+        active_ref = f"rel.{b['relation']}.active"
+        rel_before, rel_after = before.relations.get(b["relation"]), after.relations.get(b["relation"])
+        dormant = (hop is None and rel_before is not None and not rel_before.active
+                   and (rel_after is None or not rel_after.active))
+        for r, op in b["reads"]:
+            if dormant and r != active_ref:
+                continue
+            if op is None:                           # read by an effect
+                if hop is None or (r not in recorded and first_write.get(r, hop) < hop):
+                    continue
+                out.append((r, "rule"))
+            elif op in ("exists", "missing"):
+                out.append((r, op))
+            elif r in recorded or r not in first_write:
+                out.append((r, "rule"))
+    return out
 
 
 def _is_structure(built: Built, ref: str) -> bool:
@@ -200,15 +255,23 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
         all_reads.update(_action_reads(by_id[aid]))
     for p in goal.conditions:
         all_reads.update(_pred_reads(p))
-    rules, producers = _relevant_rules(built, all_reads)
+    rules = _relevant_rules(built, all_reads)
+    needed = all_reads | {r for b in rules for r, _ in b["reads"]}
+    writes_of = {(b["rule"], b["relation"]): b["writes"] for b in _rule_bindings(built)}
+    relevant_keys = {(b["rule"], b["relation"]) for b in rules}
+    recorded = _recorded(built)
+    produced: dict[str, list[str]] = {}
 
-    def note_rule_reads() -> None:
-        # Rules run after every step. A field they test that nobody recorded counts as "does
-        # not hold" for them, which is an unstated assumption, so it is kept and flagged.
-        for b in rules:
-            for r, op in b["reads"]:
-                if r not in producers:
-                    note(r, op if op in ("exists", "missing") else "rule")
+    def note_rule_reads(prop: dict[str, Any], before: Any) -> None:
+        # Rules run after every step and see the state after that step's action. A field
+        # they test that nobody recorded counts as "does not hold" for them, which is an
+        # unstated assumption, so it is kept and flagged.
+        for r, op in _rule_reads_seen(rules, prop, before, writes_of, recorded):
+            note(r, op)
+        for r, labels in _rule_writes(prop, writes_of, relevant_keys).items():
+            for label in labels:
+                if label not in produced.setdefault(r, []):
+                    produced[r].append(label)
 
     for c in hard:
         if c.scope == "path":
@@ -216,7 +279,8 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
                 for r in _pred_reads(p):
                     note(r, p.op)
     if not path:
-        note_rule_reads()                 # the goal may already hold through the rules
+        # The goal may already hold through the rules, as the planner sees the start.
+        note_rule_reads(propagate(built.state, built.rules), built.state)
     state = built.state.clone()
     for aid in path:
         a = by_id[aid]
@@ -227,8 +291,11 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
             note(r)
         for e in a.effects:
             written.add(norm_ref(e.ref))
-        note_rule_reads()                 # rules see the state after this step's action
         step = _apply_step(state, a, built.rules, constraints)
+        mid = state.clone()
+        for e in a.effects:
+            e.apply(mid)
+        note_rule_reads(step["propagation"], mid)   # rules see the state after this step's action
         for d in _diff_states(state, step["state"]):
             written.add(norm_ref(d["ref"]))
         state = step["state"]
@@ -242,7 +309,7 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
                     note(r, p.op)
     facts = _finish_facts(built, order, absent_ops)
     out: dict[str, Any] = {"facts": facts, "basis": basis_of(facts)}
-    derived = [{"ref": r, "producedBy": producers[r]} for r in sorted(producers) if r in all_reads or r in written]
+    derived = [{"ref": r, "producedBy": produced[r]} for r in sorted(produced) if r in needed]
     if derived:
         out["derived"] = derived
     return out
@@ -375,6 +442,7 @@ def reachable(
     relevant = {r for p in g.conditions for r in _pred_reads(p)}
     relevant |= {r for a in acts for r in _action_reads(a)}
     relevant |= {r for c in built.constraints if c.severity == "hard" for p in c.conditions for r in _pred_reads(p)}
+    relevant |= {r for b in _relevant_rules(built, relevant) for r, _ in b["reads"]}
     contested = [c for c in built.contested if c["ref"] in relevant]
     if contested:
         out["contested"] = contested
@@ -416,22 +484,26 @@ def _constraint_facts(built: Built, constraints: list[Constraint]) -> dict[str, 
                     order.append(r)
                 if p.op in ("exists", "missing"):
                     absent_ops.setdefault(r, set()).add(p.op)
-    rules, producers = _relevant_rules(built, reads)
-    derived_refs = set(producers)
-    for b in rules:
-        for r, op in b["reads"]:
-            if r in derived_refs:
-                continue
-            if r not in order:
-                order.append(r)
-            absent_ops.setdefault(r, set()).add(op if op in ("exists", "missing") else "rule")
+    rules = _relevant_rules(built, reads)
+    needed = reads | {r for b in rules for r, _ in b["reads"]}
+    writes_of = {(b["rule"], b["relation"]): b["writes"] for b in _rule_bindings(built)}
+    recorded = _recorded(built)
+    prop = propagate(built.state, built.rules)        # constraints are judged after the rules
+    produced = _rule_writes(prop, writes_of, {(b["rule"], b["relation"]) for b in rules})
+    seen = _rule_reads_seen(rules, prop, built.state, writes_of, recorded)
+    for r, op in seen:
+        if r not in order:
+            order.append(r)
+        absent_ops.setdefault(r, set()).add(op)
+    seen_refs = {r for r, _ in seen}
     facts = [_describe_support(built, r, absent_ops.get(r, set())) for r in order
              if r != "clock.tick" and not _is_structure(built, r)
-             and not (r in derived_refs and r not in built.support)]
+             and not (r in produced and r not in recorded and r not in seen_refs)]
     facts.sort(key=lambda f: (_WEAKNESS.get(f["evidence"], 0), f["ref"]))
     out: dict[str, Any] = {"facts": facts, "basis": basis_of(facts)}
-    if producers:
-        out["derived"] = [{"ref": r, "producedBy": producers[r]} for r in sorted(producers)]
+    derived = [{"ref": r, "producedBy": produced[r]} for r in sorted(produced) if r in needed]
+    if derived:
+        out["derived"] = derived
     return out
 
 
