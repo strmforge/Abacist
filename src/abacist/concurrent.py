@@ -34,6 +34,7 @@ from .core import (
     check,
     enumerate_actions,
     propagate,
+    settle_initial,
 )
 
 
@@ -173,10 +174,11 @@ def simulate_concurrent(
     when no joint step exists a wait tick is always used. Children are offered round-robin
     across parents when `max_branches` is reached; dropped branches are counted.
     """
-    init_chk = check(initial_state, constraints)
+    settled = settle_initial(initial_state, prop_rules, max_hops=max_hops)   # step 0, as in plan_concurrent
+    init_chk = check(settled["finalState"], constraints)
     init_bad, init_unknown = _path_invariant_status(init_chk, constraints)
     frontier = [{
-        "state": initial_state.clone(), "used": set(), "steps": [], "cost": 0.0,
+        "state": settled["finalState"].clone(), "used": set(), "steps": [], "cost": 0.0,
         "firstViolation": 0 if init_bad else None, "invUnknown": tuple(sorted(init_unknown)),
     }]
     truncated = 0
@@ -263,6 +265,7 @@ def simulate_concurrent(
         "memoizeStates": bool(memoize_states),
         "memoHits": memo_hits,
         "pathEnumerationComplete": (not memoize_states) and truncated == 0 and not joint_truncated,
+        "initialOverwrites": settled["overwrittenRecordedValues"],
     }
 
 
@@ -286,10 +289,10 @@ def plan_concurrent(
     ticks (the earliest the goal can hold). Path invariants are enforced as in `plan`, and
     plans record hard-constraint facts that are still missing (`pendingHardPredicates`).
     """
-    init_prop = propagate(initial_state, prop_rules, max_hops=max_hops)
+    init_prop = settle_initial(initial_state, prop_rules, max_hops=max_hops)
     init_chk = check(init_prop["finalState"], constraints)
     init_bad, init_unknown = _path_invariant_status(init_chk, constraints)
-    base = {"goalId": goal.id, "goalLabel": goal.label}
+    base = {"goalId": goal.id, "goalLabel": goal.label, "initialOverwrites": init_prop["overwrittenRecordedValues"]}
     if require_hard_constraints and init_bad:
         return {**base, "reachable": False, "plans": [], "minTicks": None, "statesExpanded": 0, "truncated": False,
                 "failureReasonCodes": ["hard_constraint_conflict"]}
@@ -299,7 +302,7 @@ def plan_concurrent(
                 "plans": [{"jointPath": [], "totalCost": 0.0, "pendingHardPredicates": pend,
                            "hardConstraintsProvenOk": not pend, "finalState": init_prop["finalState"]}],
                 "failureReasonCodes": []}
-    # Start from the state just checked (rules applied), as `plan` does.
+    # Start from step 0 (`settle_initial`), the state just checked, as `plan` and the simulators do.
     queue = deque([(init_prop["finalState"].clone(), [], set(), 0.0, tuple(sorted(init_unknown)))])
     seen: dict[tuple[Any, ...], float] = {}
     plans: list[dict[str, Any]] = []

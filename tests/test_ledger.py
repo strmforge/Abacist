@@ -148,7 +148,7 @@ class TestQuestions(unittest.TestCase):
             {"kind": "relation", "id": "r2", "source": "lead", "target": "log", "type": "mentions"},
             claim("c-approved", "entity.lead.approved", True, "assumed", "nobody has checked the approval"),
             claim("c-busy", "entity.lead.busy", True, "reported", "a colleague said the lead is busy"),
-            {"kind": "rule", "id": "auto_accept", "relation_type": "approves",
+            {"kind": "rule", "id": "auto_accept", "relation_type": "approves", "settle": True,
              "source_when": [["entity.{src}.approved", "eq", True]], "target_when": [["entity.{dst}.submitted", "eq", True]],
              "effects": [["entity.{dst}.accepted", "set", True]]},
             # A rule that writes something nothing reads: it must not show up as a dependency.
@@ -300,13 +300,13 @@ class TestQuestions(unittest.TestCase):
         self.assertEqual(r["basis"], "observed")
         self.assertNotIn("entity.a.trusted", [f["ref"] for f in r["dependsOn"]])
 
-    def _ready_world(self, evidence: str = "observed"):
+    def _ready_world(self, evidence: str = "observed", settle: bool = True):
         return [
             {"kind": "entity", "id": "a", "type": "x"},
             {"kind": "entity", "id": "b", "type": "x"},
             {"kind": "relation", "id": "ab", "source": "a", "target": "b", "type": "feeds"},
             claim("c1", "entity.a.approved", True, evidence, "approval record"),
-            {"kind": "rule", "id": "ready", "relation_type": "feeds",
+            {"kind": "rule", "id": "ready", "relation_type": "feeds", "settle": settle,
              "source_when": [["entity.{src}.approved", "eq", True]], "effects": [["entity.{dst}.ready", "set", True]]},
             {"kind": "action", "id": "deploy", "pre": [["entity.b.ready", "eq", True]],
              "effects": [["entity.b.deployed", "set", True]]},
@@ -316,6 +316,41 @@ class TestQuestions(unittest.TestCase):
             {"kind": "goal", "id": "ready_after_revoke",
              "when": [["entity.b.ready", "eq", True], ["entity.a.approved", "eq", False]]},
         ]
+
+    def test_a_settling_rule_may_not_accumulate(self) -> None:
+        w = self._ready_world() + [
+            {"kind": "rule", "id": "tally", "relation_type": "feeds", "settle": True,
+             "effects": [["var.count", "add", 1]]},
+            {"kind": "rule", "id": "odd", "relation_type": "feeds", "settle": "yes",
+             "effects": [["var.flag", "set", True]]},
+        ]
+        store = Store(tempfile.mkdtemp())
+        with self.assertRaises(WorldError) as ctx:
+            store.append(store.create("t"), w)
+        msg = " ".join(ctx.exception.errors)
+        self.assertIn("may only assign", msg)
+        self.assertIn("settle must be true or false", msg)
+
+    def test_a_settling_rule_that_contradicts_the_record_is_reported(self) -> None:
+        w = self._ready_world() + [
+            claim("c-ready", "entity.b.ready", False, "observed", "status page says not ready"),
+        ]
+        built = build(w)
+        r = reachable(built, "deployed", max_depth=1)
+        self.assertEqual(r["answer"], "yes")              # the standing rule wins, and that is said
+        self.assertEqual(r["startOverwrites"], [{"ref": "entity.b.ready", "recorded": False, "derived": True}])
+        self.assertTrue(any("settle" in n for n in r["notes"]))
+        self.assertEqual(check_now(built)["startOverwrites"], r["startOverwrites"])
+        self.assertNotIn("startOverwrites", reachable(build(self._ready_world()), "deployed", max_depth=1))
+
+    def test_a_reaction_rule_needs_a_step_before_its_value_appears(self) -> None:
+        w = build(self._ready_world(settle=False))
+        self.assertEqual(reachable(w, "deployed", max_depth=1)["answer"], "not_within_depth")
+        two = reachable(w, "deployed", max_depth=2)
+        self.assertEqual([s["action"] for s in two["plan"]["steps"]][-1], "deploy")
+        self.assertEqual(len(two["plan"]["steps"]), 2)
+        sim = simulate_summary(w, horizon=1, goals=["deployed"])
+        self.assertEqual(sim["goals"][0]["branches"]["true"], 0)      # the simulator agrees
 
     def test_the_first_step_sees_what_rules_derive_from_the_start(self) -> None:
         w = build(self._ready_world())

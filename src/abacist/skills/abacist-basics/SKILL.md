@@ -60,6 +60,12 @@ so with a `closed` entry and the search you did:
 - `constraint` with `"scope": "path"`: must hold in every state (an invariant).
   With `"scope": "final"` (default): judged on the end state only.
 - `goal`: `{"id", "when": [...]}`.
+- `rule`: `{"id", "relation_type", "source_when", "target_when", "effects"}` fires along every
+  relation of that type (`{src}`, `{dst}` are bound), once after every step. By default it is a
+  reaction: it does not run on the recorded state, so an action can still come first ("if
+  the guard is missing when trouble starts, the system fails"). Add `"settle": true` for a
+  standing derivation that is already true of the recorded facts ("an approved request is
+  ready"); such a rule may only assign values (set, set_ref, max_ref), never add.
 
 ## 4. Ask
 

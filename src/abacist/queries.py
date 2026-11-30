@@ -31,7 +31,7 @@ from .core import (
     _diff_states,
     check,
     plan,
-    propagate,
+    settle_initial,
     simulate,
 )
 from .world import Built, build, norm_ref
@@ -269,11 +269,12 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     produced: dict[str, list[str]] = {}
     empty_tests: list[str] = []
 
-    def note_rule_reads(prop: dict[str, Any], before: Any) -> None:
+    def note_rule_reads(prop: dict[str, Any], before: Any, bindings: list[dict[str, Any]] | None = None) -> None:
         # Rules run on the recorded state and after every step. A field they test that
         # nobody recorded counts as "does not hold" for them, an unstated assumption, so it
         # is flagged, unless something fills it later on the path (checked at the end).
-        for r, op, empty_test in _rule_reads_seen(rules, prop, before, writes_of, recorded):
+        for r, op, empty_test in _rule_reads_seen(rules if bindings is None else bindings, prop, before,
+                                                  writes_of, recorded):
             if empty_test:
                 if r not in written and r not in empty_tests:
                     empty_tests.append(r)
@@ -289,9 +290,11 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
             for p in c.conditions:
                 for r in _pred_reads(p):
                     note(r, p.op)
-    # The planner applies the rules to the recorded state before the first step.
-    start = propagate(built.state, built.rules)
-    note_rule_reads(start, built.state)
+    # Step 0, as the planner and the simulators see it (`settle_initial`): only rules marked
+    # `settle` have run on the recorded state, so only their reads are facts of the start.
+    start = settle_initial(built.state, built.rules)
+    settling = {r.id for r in built.rules if r.settle}
+    note_rule_reads(start, built.state, [b for b in rules if b["rule"] in settling])
     for d in _diff_states(built.state, start["finalState"]):
         written.add(norm_ref(d["ref"]))
     state = start["finalState"].clone()
@@ -463,6 +466,11 @@ def reachable(
         out["contested"] = contested
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
+    if res.get("initialOverwrites"):
+        out["startOverwrites"] = res["initialOverwrites"]
+        out.setdefault("notes", []).append(
+            "a rule marked settle replaced recorded values at the start (see startOverwrites): the record and "
+            "the rule disagree; check which one is right")
     if built.warnings:
         out.setdefault("notes", []).extend(built.warnings)
     return out
@@ -482,8 +490,9 @@ def without_actor(built: Built, goal: str | dict[str, Any] | Goal, actor: str, *
 
 
 def _now(built: Built):
-    """The recorded state with propagation rules applied, as the planner sees it at the start."""
-    return propagate(built.state, built.rules)["finalState"] if built.rules else built.state
+    """Step 0: the recorded state with the standing (settle) rules applied, as every planner
+    and simulator sees it before the first step."""
+    return settle_initial(built.state, built.rules)["finalState"]
 
 
 def _constraint_facts(built: Built, constraints: list[Constraint]) -> dict[str, Any]:
@@ -503,9 +512,10 @@ def _constraint_facts(built: Built, constraints: list[Constraint]) -> dict[str, 
     needed = reads | {r for b in rules for r, _ in b["reads"]}
     writes_of = {(b["rule"], b["relation"]): b["writes"] for b in _rule_bindings(built)}
     recorded = _recorded(built)
-    prop = propagate(built.state, built.rules)        # constraints are judged after the rules
+    prop = settle_initial(built.state, built.rules)   # constraints are judged on step 0
+    settling = {r.id for r in built.rules if r.settle}
     produced = _rule_writes(prop, writes_of, {(b["rule"], b["relation"]) for b in rules})
-    seen = _rule_reads_seen(rules, prop, built.state, writes_of, recorded)
+    seen = _rule_reads_seen([b for b in rules if b["rule"] in settling], prop, built.state, writes_of, recorded)
     for r, op, _ in seen:                             # one run: an empty field stays empty
         if r not in order:
             order.append(r)
@@ -523,9 +533,10 @@ def _constraint_facts(built: Built, constraints: list[Constraint]) -> dict[str, 
 
 
 def check_now(built: Built) -> dict[str, Any]:
-    """Which constraints hold in the recorded state (after propagation rules), which fail, and
-    which cannot be judged, each with the facts it rests on."""
-    chk = check(_now(built), built.constraints)
+    """Which constraints hold now (the recorded state with the rules marked settle applied),
+    which fail, and which cannot be judged, each with the facts it rests on."""
+    settled = settle_initial(built.state, built.rules)
+    chk = check(settled["finalState"], built.constraints)
     rows = []
     for status, items in (("violated", chk["violated"]), ("unknown", chk["unknown"]), ("satisfied", chk["satisfied"])):
         for item in items:
@@ -536,7 +547,10 @@ def check_now(built: Built) -> dict[str, Any]:
             if "derived" in cf:
                 row["derived"] = cf["derived"]
             rows.append(row)
-    return {"constraints": rows, "contested": built.contested, "warnings": built.warnings}
+    out = {"constraints": rows, "contested": built.contested, "warnings": built.warnings}
+    if settled["overwrittenRecordedValues"]:
+        out["startOverwrites"] = settled["overwrittenRecordedValues"]
+    return out
 
 
 def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
@@ -573,7 +587,7 @@ def simulate_summary(
 ) -> dict[str, Any]:
     """Run every legal course of events for `horizon` steps and count how goals turn out."""
     acts = [a for a in built.actions if a.actor not in set(without_actors)]
-    start = _now(built)               # the same starting state the planner uses
+    start = built.state               # the simulators settle step 0 themselves, as the planner does
     if concurrent:
         sim = simulate_concurrent(start, acts, built.rules, built.constraints,
                                   horizon=horizon, max_branches=max_branches)

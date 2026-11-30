@@ -26,8 +26,11 @@ schema      {"kind": "schema", "id", "label"?, "actor"?, "params": {name: domain
 constraint  {"kind": "constraint", "id", "label"?, "when": [pred], "severity"?: "hard" | "soft",
              "scope"?: "final" | "path"}
 rule        {"kind": "rule", "id", "label"?, "relation_type", "effects", "source_when"?,
-             "target_when"?, "relation_when"?, "require_active"?}
+             "target_when"?, "relation_when"?, "require_active"?, "settle"?}
               Fires along every relation of that type; "{src}", "{dst}", "{rel}" are bound.
+              A rule is a reaction: it fires after each step's action, not on the recorded
+              state. With "settle": true it is a standing derivation that already holds in
+              the recorded state (assign effects only: set, set_ref, max_ref).
 goal        {"kind": "goal", "id", "label"?, "when": [pred]}
 retract     {"kind": "retract", "id", "target", "reason"}
 
@@ -57,6 +60,7 @@ from .core import (
     Relation,
     StateEffect,
     StatePredicate,
+    SETTLING_EFFECT_OPS,
     WorldState,
     _canonical_json_default,
 )
@@ -236,6 +240,13 @@ def validate_entries(existing: list[dict[str, Any]], new: list[dict[str, Any]]) 
             _effs(e.get("effects"), f"{where}.effects", errors)
             for k in ("source_when", "target_when", "relation_when"):
                 _preds(e.get(k), f"{where}.{k}", errors)
+            if "settle" in e and not isinstance(e["settle"], bool):
+                errors.append(f"{where}: settle must be true or false")
+            elif e.get("settle") and isinstance(e.get("effects"), list):
+                ops = {f[1] for f in e["effects"] if isinstance(f, (list, tuple)) and len(f) == 3}
+                if ops - SETTLING_EFFECT_OPS:
+                    errors.append(f"{where}: a rule with settle: true may only assign (set, set_ref, max_ref); "
+                                  f"it has {', '.join(sorted(ops - SETTLING_EFFECT_OPS))}")
         elif kind == "retract":
             if e.get("target") not in ids or e.get("target") == eid:
                 errors.append(f"{where}: retract 'target' must be an earlier entry id")
@@ -358,7 +369,8 @@ def build(entries: list[dict[str, Any]], *, overrides: list[dict[str, Any]] | No
                                          _preds(e.get("source_when"), where, errors),
                                          _preds(e.get("target_when"), where, errors),
                                          _preds(e.get("relation_when"), where, errors),
-                                         _effs(e.get("effects"), where, errors)))
+                                         _effs(e.get("effects"), where, errors),
+                                         settle=bool(e.get("settle", False))))
         elif k == "constraint":
             constraints.append(Constraint(e["id"], e.get("label", e["id"]), _preds(e.get("when"), where, errors),
                                           e.get("severity", "hard"), e.get("label", ""), e.get("scope", "final")))

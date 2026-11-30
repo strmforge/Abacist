@@ -413,6 +413,13 @@ class PropagationRule:
 
     Placeholders `{src}`, `{dst}`, `{rel}` are substituted with the matched Relation's
     `source`, `target`, and `id` respectively!
+
+    Timing. By default a rule is a reaction: it fires after each step's action, never on
+    the initial state, so an action can still intervene before the rule reacts. With
+    `settle=True` the rule is a standing derivation: it also holds in the initial state,
+    and every planner and simulator applies it once at step 0, before the first action
+    (see `settle_initial`). A settling rule may only assign (`set`, `set_ref`, `max_ref`);
+    an accumulating effect would be counted once more at step 0.
     """
     id: str
     label: str
@@ -422,6 +429,7 @@ class PropagationRule:
     target_conditions: list[StatePredicate] = field(default_factory=list)
     relation_conditions: list[StatePredicate] = field(default_factory=list)
     effects: list[StateEffect] = field(default_factory=list)
+    settle: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -617,6 +625,49 @@ def propagate(
     }
 
 
+# Effects that only assign a value: applying them again leaves the state unchanged.
+SETTLING_EFFECT_OPS = frozenset({"set", "set_ref", "max_ref"})
+
+
+def settling_rules(prop_rules: list[PropagationRule]) -> list[PropagationRule]:
+    """The rules marked `settle=True`; raises if one of them accumulates."""
+    out = [r for r in prop_rules if r.settle]
+    for r in out:
+        bad = sorted({e.op for e in r.effects} - SETTLING_EFFECT_OPS)
+        if bad:
+            raise ValueError(f"rule {r.id!r} has settle=True but accumulates ({', '.join(bad)}); "
+                             "a settling rule may only assign (set, set_ref, max_ref)")
+    return out
+
+
+def settle_initial(
+    initial_state: WorldState,
+    prop_rules: list[PropagationRule],
+    *,
+    max_hops: int = 4,
+) -> dict[str, Any]:
+    """Step 0: the state every planner and simulator starts from, so that they agree.
+
+    `plan`, `plan_concurrent`, `simulate` and `simulate_concurrent` all check the goal and
+    the constraints at step 0 on this state and take their first step from it. It is the
+    initial state with only the rules marked `settle=True` applied: standing derivations
+    that already hold in the recorded state. All other rules are reactions; they first fire
+    after the first step's action, and every rule (settling or not) fires once after every
+    step, as before. With no settling rules, step 0 is the initial state itself.
+
+    Returns `propagate`'s result plus `overwrittenRecordedValues`: recorded values that a
+    settling rule replaced at step 0 (a recorded fact that contradicts a standing rule), so
+    callers can report them instead of silently overriding the record.
+    """
+    prop = propagate(initial_state, settling_rules(prop_rules), max_hops=max_hops)
+    overwritten = [
+        {"ref": d["ref"], "recorded": d["baseline"], "derived": d["counterfactual"]}
+        for d in _diff_states(initial_state, prop["finalState"])
+        if d["baseline"] is not None
+    ]
+    return {**prop, "overwrittenRecordedValues": overwritten}
+
+
 def enumerate_actions(
     state: WorldState,
     actions: list[Action],
@@ -753,14 +804,17 @@ def simulate(
         raise ValueError(f"Unsupported truncation_policy: {truncation_policy!r}")
     action_by_id = {a.id: a for a in actions}
     # Step 0 baseline check + propagation preview (without mutating tick)
-    initial_chk = check(initial_state, constraints)
+    # Step 0: the settled initial state (see `settle_initial`), the same start `plan` uses.
+    settled = settle_initial(initial_state, prop_rules, max_hops=max_hops)
+    start_state = settled["finalState"]
+    initial_chk = check(start_state, constraints)
     init_inv_violated, init_inv_unknown = _path_invariant_status(initial_chk, constraints)
     truncated_by_action: dict[str, int] = {}
     truncated_by_first_action: dict[str, int] = {}
 
     frontier: list[dict[str, Any]] = [{
         "branchId": "b0",
-        "state": initial_state.clone(),
+        "state": start_state.clone(),
         "used": set(),
         "steps": [],
         "totalCostRaw": 0.0,
@@ -988,6 +1042,7 @@ def simulate(
         "unknownPreconditionCount": len(unknown_precondition_actions),
         "unknownPreconditionActions": unknown_precondition_actions,
         "uncomputableBoundaries": uncomputable_signals,
+        "initialOverwrites": settled["overwrittenRecordedValues"],
     }
 
 
@@ -1452,7 +1507,7 @@ def plan(
     `statesExpanded` counts every enqueued expansion including strictly cheaper re-entries).
     """
     action_by_id = {a.id: a for a in actions}
-    init_prop = propagate(initial_state, prop_rules)
+    init_prop = settle_initial(initial_state, prop_rules)
     init_chk = check(init_prop["finalState"], constraints)
     strict = bool(require_proven_hard_constraints and require_hard_constraints)
     init_pending = tuple(sorted(init_chk["unknownHardPredicates"]))
@@ -1461,6 +1516,7 @@ def plan(
     if require_hard_constraints and init_inv_violated:
         return {
             "goalId": goal.id,
+            "initialOverwrites": init_prop["overwrittenRecordedValues"],
             "goalLabel": goal.label,
             "reachable": False,
             "provenReachable": False,
@@ -1494,6 +1550,7 @@ def plan(
         if not (strict and init_pending):
             return {
                 "goalId": goal.id,
+                "initialOverwrites": init_prop["overwrittenRecordedValues"],
                 "goalLabel": goal.label,
                 "reachable": True,
                 "provenReachable": init_plan["hardConstraintsProvenOk"],
@@ -1515,9 +1572,8 @@ def plan(
     else:
         initial_pending_plan = None
 
-    # The search starts from the state the goal and constraints were just checked on: the
-    # initial state with propagation rules applied. Starting from the raw state would hide
-    # rule-derived values from the first action's preconditions.
+    # The search starts from step 0 (`settle_initial`), the state the goal and constraints
+    # were just checked on and the state `simulate` starts from.
     start_state = init_prop["finalState"]
     queue: deque[tuple[WorldState, list[str], list[str], set[str], float, tuple[str, ...]]] = deque([
         (start_state.clone(), [], [], set(), 0.0, init_path_pending)
@@ -1700,6 +1756,7 @@ def plan(
 
     return {
         "goalId": goal.id,
+        "initialOverwrites": init_prop["overwrittenRecordedValues"],
         "goalLabel": goal.label,
         "reachable": len(found_plans) > 0,
         "provenReachable": any(p["hardConstraintsProvenOk"] for p in found_plans),
