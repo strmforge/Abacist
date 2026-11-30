@@ -333,6 +333,24 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     return out
 
 
+def _start_findings(overwrites: list[dict[str, Any]] | None, conflicts: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """What the rules marked settle did at the start that the record itself does not show."""
+    out: dict[str, Any] = {}
+    if overwrites:
+        out["startOverwrites"] = overwrites
+    if conflicts:
+        out["startWriteConflicts"] = conflicts
+    return out
+
+
+_START_NOTES = {
+    "startOverwrites": ("a rule marked settle replaced recorded values at the start (see startOverwrites): the "
+                        "record and the rule disagree; check which one is right"),
+    "startWriteConflicts": ("rules marked settle wrote different values to the same field at the start (see "
+                            "startWriteConflicts); which one wins depends only on rule ids, so fix the rules"),
+}
+
+
 def basis_of(facts: list[dict[str, Any]]) -> str:
     kinds = {f["evidence"] for f in facts}
     if "hypothetical" in kinds:
@@ -466,11 +484,10 @@ def reachable(
         out["contested"] = contested
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
-    if res.get("initialOverwrites"):
-        out["startOverwrites"] = res["initialOverwrites"]
-        out.setdefault("notes", []).append(
-            "a rule marked settle replaced recorded values at the start (see startOverwrites): the record and "
-            "the rule disagree; check which one is right")
+    start = _start_findings(res.get("initialOverwrites"), res.get("initialWriteConflicts"))
+    out.update(start)
+    for key in start:
+        out.setdefault("notes", []).append(_START_NOTES[key])
     if built.warnings:
         out.setdefault("notes", []).extend(built.warnings)
     return out
@@ -486,7 +503,7 @@ def without_actor(built: Built, goal: str | dict[str, Any] | Goal, actor: str, *
         "withActor": {k: with_all.get(k) for k in ("answer", "basis", "plan")},
         "withoutActor": {k: without.get(k) for k in ("answer", "basis", "plan", "gaps")},
         "independentOfActor": without["answer"] == "yes",
-        **({"startOverwrites": with_all["startOverwrites"]} if with_all.get("startOverwrites") else {}),
+        **_start_findings(with_all.get("startOverwrites"), with_all.get("startWriteConflicts")),
     }
 
 
@@ -549,8 +566,7 @@ def check_now(built: Built) -> dict[str, Any]:
                 row["derived"] = cf["derived"]
             rows.append(row)
     out = {"constraints": rows, "contested": built.contested, "warnings": built.warnings}
-    if settled["overwrittenRecordedValues"]:
-        out["startOverwrites"] = settled["overwrittenRecordedValues"]
+    out.update(_start_findings(settled["overwrittenRecordedValues"], settled["writeConflicts"]))
     return out
 
 
@@ -575,9 +591,10 @@ def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
         if rb["status"] != ra["status"]:
             flips.append({"constraint": rb["constraint"], "before": rb["status"], "after": ra["status"]})
     out = {"changes": changes, "goals": rows, "constraintChanges": flips}
-    if cb.get("startOverwrites") or ca.get("startOverwrites"):
-        # Settling rules may also replace a hypothetical value: shown for both worlds.
-        out["startOverwrites"] = {"before": cb.get("startOverwrites", []), "after": ca.get("startOverwrites", [])}
+    # Settling rules may also replace a hypothetical value or conflict over it: shown for both worlds.
+    for key in ("startOverwrites", "startWriteConflicts"):
+        if cb.get(key) or ca.get(key):
+            out[key] = {"before": cb.get(key, []), "after": ca.get(key, [])}
     return out
 
 
@@ -623,5 +640,5 @@ def simulate_summary(
         "complete": sim.get("truncatedBranches", 0) == 0,
         "pathInvariantViolations": sum(1 for b in sim["branches"] if not b.get("pathInvariantsOk", True)),
         "goals": per_goal,
-        **({"startOverwrites": sim["initialOverwrites"]} if sim.get("initialOverwrites") else {}),
+        **_start_findings(sim.get("initialOverwrites"), sim.get("initialWriteConflicts")),
     }

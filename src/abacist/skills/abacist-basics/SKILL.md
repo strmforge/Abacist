@@ -65,7 +65,9 @@ so with a `closed` entry and the search you did:
   reaction: it does not run on the recorded state, so an action can still come first ("if
   the guard is missing when trouble starts, the system fails"). Add `"settle": true` for a
   standing derivation that is already true of the recorded facts ("an approved request is
-  ready"); such a rule may only assign values (set, set_ref, max_ref), never add.
+  ready"); such a rule may only assign values (set, set_ref, max_ref), never add. Answers list
+  `startOverwrites` (a settle rule changed a recorded value) and `startWriteConflicts` (two
+  settle rules disagree): resolve those before relying on the answer.
 
 ## 4. Ask
 

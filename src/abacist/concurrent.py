@@ -266,6 +266,7 @@ def simulate_concurrent(
         "memoHits": memo_hits,
         "pathEnumerationComplete": (not memoize_states) and truncated == 0 and not joint_truncated,
         "initialOverwrites": settled["overwrittenRecordedValues"],
+        "initialWriteConflicts": settled["writeConflicts"],
     }
 
 
@@ -292,7 +293,8 @@ def plan_concurrent(
     init_prop = settle_initial(initial_state, prop_rules, max_hops=max_hops)
     init_chk = check(init_prop["finalState"], constraints)
     init_bad, init_unknown = _path_invariant_status(init_chk, constraints)
-    base = {"goalId": goal.id, "goalLabel": goal.label, "initialOverwrites": init_prop["overwrittenRecordedValues"]}
+    base = {"goalId": goal.id, "goalLabel": goal.label, "initialOverwrites": init_prop["overwrittenRecordedValues"],
+            "initialWriteConflicts": init_prop["writeConflicts"]}
     if require_hard_constraints and init_bad:
         return {**base, "reachable": False, "plans": [], "minTicks": None, "statesExpanded": 0, "truncated": False,
                 "failureReasonCodes": ["hard_constraint_conflict"]}

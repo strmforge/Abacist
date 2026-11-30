@@ -78,8 +78,9 @@ Propagation rules fire once after every step, after that step's action. By defau
 a reaction and does not run on the recorded state, so an action can still come first. A rule
 marked `"settle": true` is a standing derivation (it may only assign values): it already
 holds in the recorded state, so it is also applied once before the first step. The planner,
-the simulator and `check_constraints` all start from that same state; if a settling rule
-replaces a recorded value, the answer lists it under `startOverwrites`.
+the simulator and `check_constraints` all start from that same state. If a settling rule
+replaces a recorded value, the answer lists it under `startOverwrites`; if two settling rules
+write different values to one field, under `startWriteConflicts`.
 
 Facts that rules read and that can affect the plan, the goal or a hard constraint count
 toward the basis whether or not the rule fired, and a recorded fact counts even when some

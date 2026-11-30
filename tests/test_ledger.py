@@ -367,6 +367,49 @@ class TestQuestions(unittest.TestCase):
         self.assertEqual(refs(wi["startOverwrites"]["before"]), expected)
         self.assertEqual(wi["startOverwrites"]["after"], [])      # approval withdrawn: the rules no longer fire
 
+    def test_a_small_weight_change_at_the_start_is_seen_everywhere(self) -> None:
+        # A settling rule moves a relation weight across a threshold by less than 1e-4.
+        w = [
+            {"kind": "entity", "id": "a", "type": "node"},
+            {"kind": "entity", "id": "b", "type": "node"},
+            {"kind": "relation", "id": "ab", "source": "a", "target": "b", "type": "feeds", "weight": 0.12341},
+            {"kind": "rule", "id": "a_raise", "relation_type": "feeds", "settle": True,
+             "effects": [["rel.{rel}.weight", "set", 0.12344]]},
+            {"kind": "rule", "id": "b_flag", "relation_type": "feeds", "settle": True,
+             "relation_when": [["rel.{rel}.weight", "gt", 0.12342]], "effects": [["entity.{dst}.flagged", "set", True]]},
+            {"kind": "constraint", "id": "heavy", "when": [["rel.ab.weight", "gt", 0.12342]]},
+            {"kind": "goal", "id": "flagged", "when": [["entity.b.flagged", "eq", True]]},
+        ]
+        built = build(w)
+        overwrite = {"ref": "rel.ab.weight", "recorded": 0.12341, "derived": 0.12344}
+        now = check_now(built)
+        self.assertEqual(now["constraints"][0]["status"], "satisfied")
+        self.assertIn(overwrite, now["startOverwrites"])
+        r = reachable(built, "flagged", max_depth=1)
+        self.assertEqual((r["answer"], r["plan"]["steps"]), ("yes", []))     # the dependent rule fired at the start
+        self.assertIn(overwrite, r["startOverwrites"])
+        self.assertIn(overwrite, simulate_summary(built, horizon=1)["startOverwrites"])
+
+    def test_a_write_conflict_at_the_start_is_reported_by_every_answer(self) -> None:
+        w = self._ready_world() + [
+            {"kind": "rule", "id": "r_false", "relation_type": "feeds", "settle": True,
+             "effects": [["rel.{rel}.checked", "set", False]]},
+            {"kind": "rule", "id": "r_true", "relation_type": "feeds", "settle": True,
+             "effects": [["rel.{rel}.checked", "set", True]]},
+        ]
+        built = build(w)
+        for name, res in (("reachable", reachable(built, "deployed", max_depth=1)),
+                          ("check_now", check_now(built)),
+                          ("simulate", simulate_summary(built, horizon=1)),
+                          ("concurrent", simulate_summary(built, horizon=1, concurrent=True)),
+                          ("without", without_actor(built, "deployed", "ops", max_depth=1))):
+            with self.subTest(name):
+                self.assertEqual([c["ref"] for c in res["startWriteConflicts"]], ["rel.ab.checked"])
+        r = reachable(built, "deployed", max_depth=1)
+        self.assertTrue(any("rule ids" in n for n in r["notes"]))
+        wi = what_if(w, [{"ref": "entity.a.approved", "value": True}], ["deployed"], max_depth=1)
+        self.assertEqual(len(wi["startWriteConflicts"]["before"]), 1)
+
     def test_a_settling_rule_that_contradicts_the_record_is_reported(self) -> None:
         w = self._ready_world() + [
             claim("c-ready", "entity.b.ready", False, "observed", "status page says not ready"),

@@ -319,7 +319,7 @@ class WorldState:
                     "source": r.source,
                     "target": r.target,
                     "kind": r.kind,
-                    "weight": round(float(r.weight), 4),
+                    "weight": float(r.weight),          # exact: a small change can cross a threshold
                     "active": r.active,
                     "attrs": r.attrs,
                 }
@@ -823,7 +823,7 @@ def simulate(
         "pathInvariantUnknownPredicates": tuple(sorted(init_inv_unknown)),
     }]
     truncated_branches = 0
-    write_conflict_count = 0
+    write_conflict_count = len(settled["writeConflicts"])      # step 0 counts too
     memo_hits = 0
     uncomputable_signals: list[str] = []
     unknown_precondition_actions: list[dict[str, Any]] = []
@@ -1043,6 +1043,7 @@ def simulate(
         "unknownPreconditionActions": unknown_precondition_actions,
         "uncomputableBoundaries": uncomputable_signals,
         "initialOverwrites": settled["overwrittenRecordedValues"],
+        "initialWriteConflicts": settled["writeConflicts"],
     }
 
 
@@ -1063,7 +1064,7 @@ def _diff_states(base: WorldState, alt: WorldState) -> list[dict[str, Any]]:
         if br and ar:
             if br.active != ar.active:
                 diffs.append({"ref": f"rel.{rid}.active", "baseline": br.active, "counterfactual": ar.active})
-            if round(br.weight, 4) != round(ar.weight, 4):
+            if br.weight != ar.weight:
                 diffs.append({"ref": f"rel.{rid}.weight", "baseline": br.weight, "counterfactual": ar.weight})
             for ak in sorted(set(br.attrs) | set(ar.attrs)):
                 if br.attrs.get(ak) != ar.attrs.get(ak):
@@ -1128,7 +1129,8 @@ def counterfactual(
         "baselineViolations": b0["violatedConstraints"],
         "counterfactualViolations": a0["violatedConstraints"],
         "stateDiffs": state_diffs,
-        "changedOutcome": len(state_diffs) > 0 or (b0["violatedConstraints"] != a0["violatedConstraints"]),
+        "changedOutcome": (len(state_diffs) > 0 or b0["violatedConstraints"] != a0["violatedConstraints"]
+                           or bool(goal_delta and goal_delta["flipsReachability"])),
         "goalDelta": goal_delta,
     }
 
@@ -1521,6 +1523,7 @@ def plan(
         return {
             "goalId": goal.id,
             "initialOverwrites": init_prop["overwrittenRecordedValues"],
+            "initialWriteConflicts": init_prop["writeConflicts"],
             "goalLabel": goal.label,
             "reachable": False,
             "provenReachable": False,
@@ -1555,6 +1558,7 @@ def plan(
             return {
                 "goalId": goal.id,
                 "initialOverwrites": init_prop["overwrittenRecordedValues"],
+                "initialWriteConflicts": init_prop["writeConflicts"],
                 "goalLabel": goal.label,
                 "reachable": True,
                 "provenReachable": init_plan["hardConstraintsProvenOk"],
@@ -1761,6 +1765,7 @@ def plan(
     return {
         "goalId": goal.id,
         "initialOverwrites": init_prop["overwrittenRecordedValues"],
+        "initialWriteConflicts": init_prop["writeConflicts"],
         "goalLabel": goal.label,
         "reachable": len(found_plans) > 0,
         "provenReachable": any(p["hardConstraintsProvenOk"] for p in found_plans),
