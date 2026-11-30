@@ -34,6 +34,9 @@ One `world_record` call takes a list of entries:
   Never record a second, different value without superseding: the two will be reported as
   contested and the field becomes unknown.
 - References: `var.<name>`, `entity.<id>.<attr>`, `rel.<id>.active|weight|<attr>`.
+- Every entry's `id` uses ASCII letters, digits, `_`, `-` and `:` only, starts with a letter,
+  digit or `_`, and has at most 128 characters. No dots: dots separate the parts of a
+  reference (`c_db_1`, not `db.c1`).
 
 ### Unknown is not false
 
