@@ -69,8 +69,12 @@ a decision with unknown facts.
 |---|---|
 | `observed` | every fact used was seen directly, or is a declared closed-world default |
 | `depends_on_reports` | at least one fact is only reported |
-| `depends_on_assumptions` | at least one fact is assumed, or an unrecorded field was read as absent |
+| `depends_on_assumptions` | at least one fact is assumed, or an unrecorded field was read as absent (by a precondition or by a propagation rule) |
 | `hypothetical` | the answer uses a what-if value |
+
+Facts read by propagation rules that can affect the plan, the goal or a hard constraint count
+toward the basis whether or not the rule fired; values the rules produce are listed under
+`derived`.
 
 ## The ledger
 

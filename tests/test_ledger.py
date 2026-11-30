@@ -138,6 +138,79 @@ class TestQuestions(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "satisfied")
         self.assertEqual(rows[0]["basis"], "depends_on_reports")
 
+    def _rule_world(self):
+        return [
+            {"kind": "entity", "id": "lead", "type": "person"},
+            {"kind": "entity", "id": "req", "type": "request"},
+            {"kind": "entity", "id": "log", "type": "file"},
+            {"kind": "relation", "id": "r1", "source": "lead", "target": "req", "type": "approves"},
+            {"kind": "relation", "id": "r2", "source": "lead", "target": "log", "type": "mentions"},
+            claim("c-approved", "entity.lead.approved", True, "assumed", "nobody has checked the approval"),
+            claim("c-busy", "entity.lead.busy", True, "reported", "a colleague said the lead is busy"),
+            {"kind": "rule", "id": "auto_accept", "relation_type": "approves",
+             "source_when": [["entity.{src}.approved", "eq", True]], "target_when": [["entity.{dst}.submitted", "eq", True]],
+             "effects": [["entity.{dst}.accepted", "set", True]]},
+            # A rule that writes something nothing reads: it must not show up as a dependency.
+            {"kind": "rule", "id": "note_busy", "relation_type": "mentions",
+             "source_when": [["entity.{src}.busy", "eq", True]], "effects": [["entity.{dst}.noted", "set", True]]},
+            {"kind": "action", "id": "submit", "effects": [["entity.req.submitted", "set", True]]},
+            {"kind": "goal", "id": "accepted", "when": [["entity.req.accepted", "eq", True]]},
+            {"kind": "constraint", "id": "accepted_means_approved", "scope": "final", "severity": "soft",
+             "when": [["entity.req.accepted", "neq", False]]},
+        ]
+
+    def test_facts_read_by_propagation_rules_count_toward_the_basis(self) -> None:
+        w = self._rule_world()
+        r = reachable(build(w), "accepted", max_depth=1)
+        self.assertEqual(r["answer"], "yes")
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+        refs = [f["ref"] for f in r["dependsOn"]]
+        self.assertEqual(refs[0], "entity.lead.approved")
+        self.assertNotIn("entity.lead.busy", refs)
+        self.assertEqual(r["derived"], [{"ref": "entity.req.accepted", "producedBy": ["auto_accept@r1"]}])
+        # Without the assumption the goal is out of reach in one step.
+        without = [e for e in w if e["id"] != "c-approved"]
+        self.assertEqual(reachable(build(without), "accepted", max_depth=1)["answer"], "not_within_depth")
+        # Once the approval is observed, the basis becomes observed.
+        seen = w + [claim("c-approved-2", "entity.lead.approved", True, "observed", "approval record #41",
+                          supersedes=["c-approved"])]
+        self.assertEqual(reachable(build(seen), "accepted", max_depth=1)["basis"], "observed")
+
+    def test_a_rule_held_back_by_a_fact_still_counts(self) -> None:
+        w = self._rule_world()
+        w[5] = claim("c-approved", "entity.lead.approved", False, "assumed", "probably not approved yet")
+        w += [{"kind": "action", "id": "escalate", "effects": [["entity.req.accepted", "set", True]], "cost": 5}]
+        r = reachable(build(w), "accepted", max_depth=2)
+        self.assertEqual(r["answer"], "yes")
+        # The plan uses `escalate`, but whether `auto_accept` would have fired rests on the assumption.
+        self.assertIn("entity.lead.approved", [f["ref"] for f in r["dependsOn"]])
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+
+    def test_a_rule_test_on_an_unrecorded_field_is_flagged(self) -> None:
+        w = self._rule_world()
+        # The fallback route works only if auto_accept does NOT fire, i.e. while `vetoed` is not true.
+        w += [
+            {"kind": "rule", "id": "veto", "relation_type": "approves",
+             "source_when": [["entity.{src}.vetoed", "eq", True]], "effects": [["entity.{dst}.blocked", "set", True]]},
+            {"kind": "action", "id": "fast_track", "pre": [["entity.req.blocked", "missing"]],
+             "effects": [["entity.req.fast", "set", True]]},
+            {"kind": "goal", "id": "fast", "when": [["entity.req.fast", "eq", True]]},
+        ]
+        r = reachable(build(w), "fast", max_depth=1)
+        self.assertEqual(r["answer"], "yes")
+        vetoed = next(f for f in r["dependsOn"] if f["ref"] == "entity.lead.vetoed")
+        self.assertEqual(vetoed["evidence"], "absent")
+        self.assertIn("propagation rule", vetoed["note"])
+        self.assertEqual(r["basis"], "depends_on_assumptions")
+        # Relations are model structure, not facts: they never appear as dependencies.
+        self.assertFalse([f for f in r["dependsOn"] if f["ref"].startswith("rel.")])
+
+    def test_check_now_follows_rules(self) -> None:
+        rows = check_now(build(self._rule_world()))["constraints"]
+        row = next(x for x in rows if x["constraint"] == "accepted_means_approved")
+        self.assertEqual(row["basis"], "depends_on_assumptions")
+        self.assertIn("entity.lead.approved", [f["ref"] for f in row["facts"]])
+
     def test_budget_cut_is_undetermined(self) -> None:
         r = reachable(build(migration_world()), "migrated", max_states=1)
         self.assertEqual(r["answer"], "undetermined")

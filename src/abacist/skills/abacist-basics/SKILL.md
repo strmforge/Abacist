@@ -59,7 +59,8 @@ so with a `closed` entry and the search you did:
 ## 4. Ask
 
 - `ask_reachable(world, goal)`: answer, plan, `dependsOn` (weakest fact first), `basis`,
-  `missingFacts`, `contested`.
+  `missingFacts`, `contested`. `dependsOn` includes facts that propagation rules test;
+  values those rules produce are listed under `derived`.
 - `ask_without(world, goal, actor)`: does it still happen if this actor does nothing?
 - `ask_what_if(world, changes, goals)`: what changes if some facts were different.
 - `check_constraints(world)`: what holds now.

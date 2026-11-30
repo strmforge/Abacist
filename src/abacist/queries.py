@@ -19,7 +19,20 @@ from __future__ import annotations
 from typing import Any
 
 from .concurrent import simulate_concurrent
-from .core import Action, Constraint, Goal, StatePredicate, _apply_step, _diff_states, check, plan, simulate
+from .core import (
+    Action,
+    Constraint,
+    Goal,
+    StatePredicate,
+    _apply_step,
+    _bind_effect,
+    _bind_predicate,
+    _diff_states,
+    check,
+    plan,
+    propagate,
+    simulate,
+)
 from .world import Built, build, norm_ref
 
 ANSWER = {"proven": "yes", "pending_facts": "yes_if_facts", "unreachable": "not_within_depth",
@@ -73,13 +86,98 @@ def _describe_support(built: Built, ref: str, absent_ops: set[str]) -> dict[str,
     contested = next((c for c in built.contested if c["ref"] == ref), None)
     if contested:
         return {"ref": ref, "value": None, "evidence": "contested", "claims": contested["claims"]}
-    note = ("read as absent; no claim and no closed-world entry, so this treats "
-            "'not recorded' as 'not there'") if absent_ops else "not recorded"
+    if "rule" in absent_ops:
+        note = ("not recorded; a propagation rule tests it and treats 'unknown' as 'does not hold'. "
+                "Record it, or declare a closed world for it, if that is really the case")
+    elif absent_ops:
+        note = ("read as absent; no claim and no closed-world entry, so this treats "
+                "'not recorded' as 'not there'")
+    else:
+        note = "not recorded"
     return {"ref": ref, "value": None, "evidence": "absent", "note": note}
 
 
+def _rule_bindings(built: Built) -> list[dict[str, Any]]:
+    """Every (rule, relation) pair a propagation rule can fire on, with what it reads and writes."""
+    out = []
+    relations = sorted(built.state.relations.values(), key=lambda r: r.id)
+    for rule in sorted(built.rules, key=lambda r: r.id):
+        for rel in relations:
+            if rel.kind != rule.relation_kind:
+                continue
+            reads: list[tuple[str, str | None]] = []
+            if rule.require_active:
+                reads.append((f"rel.{rel.id}.active", "eq"))
+            for p in rule.source_conditions + rule.target_conditions + rule.relation_conditions:
+                bp = _bind_predicate(p, rel.source, rel.target, rel.id)
+                reads += [(r, bp.op) for r in _pred_reads(bp)]
+            writes = []
+            for e in rule.effects:
+                be = _bind_effect(e, rel.source, rel.target, rel.id)
+                writes.append(norm_ref(be.ref))
+                if be.op in ("add", "add_ref", "max_ref"):
+                    reads.append((norm_ref(be.ref), None))
+                if be.op in ("set_ref", "add_ref", "max_ref"):
+                    reads.append((norm_ref(str(be.value)), None))
+            out.append({"rule": rule.id, "relation": rel.id, "reads": reads, "writes": writes})
+    return out
+
+
+def _relevant_rules(built: Built, read_refs: set[str]) -> tuple[list[dict[str, Any]], dict[str, list[str]]]:
+    """Rule bindings that can write anything in `read_refs`, closed under chaining.
+
+    A binding counts whether or not it fired: a rule that did not fire may have been held
+    back by a fact, and that fact matters just as much. Returns the bindings and, for each
+    ref they write that is read, the rules that can produce it.
+    """
+    bindings = _rule_bindings(built)
+    wanted = set(read_refs)
+    chosen: list[dict[str, Any]] = []
+    changed = True
+    while changed:
+        changed = False
+        for b in bindings:
+            if b in chosen or not wanted.intersection(b["writes"]):
+                continue
+            chosen.append(b)
+            for r, _ in b["reads"]:
+                if r not in wanted:
+                    wanted.add(r)
+                    changed = True
+            changed = True
+    producers: dict[str, list[str]] = {}
+    for b in chosen:
+        for w in b["writes"]:
+            if w in wanted:
+                producers.setdefault(w, [])
+                label = f"{b['rule']}@{b['relation']}"
+                if label not in producers[w]:
+                    producers[w].append(label)
+    return chosen, producers
+
+
+def _is_structure(built: Built, ref: str) -> bool:
+    """`rel.<id>.active|weight` of a declared relation with no claim: part of the model, not a fact."""
+    parts = ref.split(".", 2)
+    return (len(parts) == 3 and parts[0] == "rel" and parts[1] in built.state.relations
+            and parts[2] in ("active", "weight") and ref not in built.support)
+
+
+def _finish_facts(built: Built, order: list[str], absent_ops: dict[str, set[str]]) -> list[dict[str, Any]]:
+    facts = [_describe_support(built, r, absent_ops.get(r, set())) for r in order
+             if r != "clock.tick" and not _is_structure(built, r)]
+    facts = [f for f in facts if not (f["evidence"] == "absent" and f["ref"] not in absent_ops)]
+    facts.sort(key=lambda f: (_WEAKNESS.get(f["evidence"], 0), f["ref"]))
+    return facts
+
+
 def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Constraint]) -> dict[str, Any]:
-    """Facts from the starting state that a path's outcome depends on, weakest first."""
+    """Facts from the starting state that a path's outcome depends on, weakest first.
+
+    This includes facts read by propagation rules that can affect anything the path, the goal
+    or a hard constraint reads (whether or not the rule fired), so the basis is never stronger
+    than the weakest of them. Values produced by rules are listed under `derived`.
+    """
     by_id = {a.id: a for a in built.actions}
     written: set[str] = set()
     order: list[str] = []
@@ -88,18 +186,38 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     def note(ref: str, op: str | None = None) -> None:
         if ref in written:
             return
+        if op in ("missing", "exists", "rule"):
+            absent_ops.setdefault(ref, set()).add(op)
         if ref not in order:
             order.append(ref)
-        if op in ("missing", "exists"):
-            absent_ops.setdefault(ref, set()).add(op)
 
-    for c in constraints:
-        if c.severity == "hard" and c.scope == "path":
+    all_reads: set[str] = set()
+    hard = [c for c in constraints if c.severity == "hard"]
+    for c in hard:
+        for p in c.conditions:
+            all_reads.update(_pred_reads(p))
+    for aid in path:
+        all_reads.update(_action_reads(by_id[aid]))
+    for p in goal.conditions:
+        all_reads.update(_pred_reads(p))
+    rules, producers = _relevant_rules(built, all_reads)
+
+    def note_rule_reads() -> None:
+        # Rules run after every step. A field they test that nobody recorded counts as "does
+        # not hold" for them, which is an unstated assumption, so it is kept and flagged.
+        for b in rules:
+            for r, op in b["reads"]:
+                if r not in producers:
+                    note(r, op if op in ("exists", "missing") else "rule")
+
+    for c in hard:
+        if c.scope == "path":
             for p in c.conditions:
                 for r in _pred_reads(p):
                     note(r, p.op)
+    if not path:
+        note_rule_reads()                 # the goal may already hold through the rules
     state = built.state.clone()
-    propagation_fired: list[str] = []
     for aid in path:
         a = by_id[aid]
         for p in a.preconditions:
@@ -107,30 +225,26 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
                 note(r, p.op)
         for r in _action_reads(a):
             note(r)
-        step = _apply_step(state, a, built.rules, constraints)
-        for ev in step["propagation"].get("events", []):
-            propagation_fired.append(ev.get("ruleId", "?"))
-        for d in _diff_states(state, step["state"]):
-            written.add(norm_ref(d["ref"]))
         for e in a.effects:
             written.add(norm_ref(e.ref))
+        note_rule_reads()                 # rules see the state after this step's action
+        step = _apply_step(state, a, built.rules, constraints)
+        for d in _diff_states(state, step["state"]):
+            written.add(norm_ref(d["ref"]))
         state = step["state"]
     for p in goal.conditions:
         for r in _pred_reads(p):
             note(r, p.op)
-    for c in constraints:
-        if c.severity == "hard" and c.scope == "final":
+    for c in hard:
+        if c.scope == "final":
             for p in c.conditions:
                 for r in _pred_reads(p):
                     note(r, p.op)
-    facts = [_describe_support(built, r, absent_ops.get(r, set()))
-             for r in order if r != "clock.tick"]
-    facts = [f for f in facts if not (f["evidence"] == "absent" and f["ref"] not in absent_ops)]
-    facts.sort(key=lambda f: (_WEAKNESS.get(f["evidence"], 0), f["ref"]))
+    facts = _finish_facts(built, order, absent_ops)
     out: dict[str, Any] = {"facts": facts, "basis": basis_of(facts)}
-    if propagation_fired:
-        out["note"] = ("propagation rules fired on this path (" + ", ".join(sorted(set(propagation_fired)))
-                       + "); facts those rules read are not listed")
+    derived = [{"ref": r, "producedBy": producers[r]} for r in sorted(producers) if r in all_reads or r in written]
+    if derived:
+        out["derived"] = derived
     return out
 
 
@@ -235,23 +349,24 @@ def reachable(
         sup = path_support(built, best["actionPath"], g, built.constraints)
         out["basis"] = sup["basis"]
         out["dependsOn"] = sup["facts"]
-        if "note" in sup:
-            out.setdefault("notes", []).append(sup["note"])
+        if "derived" in sup:
+            out["derived"] = sup["derived"]
     else:
         out["gaps"] = {"codes": res.get("failureReasonCodes", []),
                        "reasons": res.get("uncomputableOrBlockedReasons", [])}
         if res.get("pendingPlans"):
             out["gaps"]["unprovenPlans"] = [p["actionPath"] for p in res["pendingPlans"][:alternatives]]
-        start = check(built.state, built.constraints)
+        start = check(_now(built), built.constraints)
         broken = [c for c in built.constraints if c.severity == "hard" and c.scope == "path"
                   and c.id in {v["constraintId"] for v in start["violated"]}]
         if broken:
             # The start state itself breaks an invariant: no depth would help.
             out["answer"] = "no"
-            facts = [_describe_support(built, r, set()) for c in broken for p in c.conditions for r in _pred_reads(p)]
-            facts.sort(key=lambda f: (_WEAKNESS.get(f["evidence"], 0), f["ref"]))
-            out["basis"] = basis_of(facts)
-            out["dependsOn"] = facts
+            cf = _constraint_facts(built, broken)
+            out["basis"] = cf["basis"]
+            out["dependsOn"] = cf["facts"]
+            if "derived" in cf:
+                out["derived"] = cf["derived"]
             out["gaps"]["startViolates"] = [c.id for c in broken]
     mf = missing_facts(Built(built.state, acts, built.rules, built.constraints, built.goals,
                              built.support, built.contested), g)
@@ -283,21 +398,57 @@ def without_actor(built: Built, goal: str | dict[str, Any] | Goal, actor: str, *
     }
 
 
+def _now(built: Built):
+    """The recorded state with propagation rules applied, as the planner sees it at the start."""
+    return propagate(built.state, built.rules)["finalState"] if built.rules else built.state
+
+
+def _constraint_facts(built: Built, constraints: list[Constraint]) -> dict[str, Any]:
+    """Facts that the given constraints rest on, including facts read by rules that feed them."""
+    order: list[str] = []
+    absent_ops: dict[str, set[str]] = {}
+    reads: set[str] = set()
+    for c in constraints:
+        for p in c.conditions:
+            for r in _pred_reads(p):
+                reads.add(r)
+                if r not in order:
+                    order.append(r)
+                if p.op in ("exists", "missing"):
+                    absent_ops.setdefault(r, set()).add(p.op)
+    rules, producers = _relevant_rules(built, reads)
+    derived_refs = set(producers)
+    for b in rules:
+        for r, op in b["reads"]:
+            if r in derived_refs:
+                continue
+            if r not in order:
+                order.append(r)
+            absent_ops.setdefault(r, set()).add(op if op in ("exists", "missing") else "rule")
+    facts = [_describe_support(built, r, absent_ops.get(r, set())) for r in order
+             if r != "clock.tick" and not _is_structure(built, r)
+             and not (r in derived_refs and r not in built.support)]
+    facts.sort(key=lambda f: (_WEAKNESS.get(f["evidence"], 0), f["ref"]))
+    out: dict[str, Any] = {"facts": facts, "basis": basis_of(facts)}
+    if producers:
+        out["derived"] = [{"ref": r, "producedBy": producers[r]} for r in sorted(producers)]
+    return out
+
+
 def check_now(built: Built) -> dict[str, Any]:
-    """Which constraints hold in the recorded state, which fail, which cannot be judged."""
-    chk = check(built.state, built.constraints)
+    """Which constraints hold in the recorded state (after propagation rules), which fail, and
+    which cannot be judged, each with the facts it rests on."""
+    chk = check(_now(built), built.constraints)
     rows = []
     for status, items in (("violated", chk["violated"]), ("unknown", chk["unknown"]), ("satisfied", chk["satisfied"])):
         for item in items:
             c = next(x for x in built.constraints if x.id == item["constraintId"])
-            refs = []
-            for p in c.conditions:
-                for r in _pred_reads(p):
-                    if r not in refs:
-                        refs.append(r)
-            facts = [_describe_support(built, r, {p.op for p in c.conditions if p.op in ("exists", "missing")}) for r in refs]
-            rows.append({"constraint": c.id, "label": c.label, "severity": c.severity, "scope": c.scope,
-                         "status": status, "facts": facts, "basis": basis_of(facts)})
+            cf = _constraint_facts(built, [c])
+            row = {"constraint": c.id, "label": c.label, "severity": c.severity, "scope": c.scope,
+                   "status": status, "facts": cf["facts"], "basis": cf["basis"]}
+            if "derived" in cf:
+                row["derived"] = cf["derived"]
+            rows.append(row)
     return {"constraints": rows, "contested": built.contested, "warnings": built.warnings}
 
 
