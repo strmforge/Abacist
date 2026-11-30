@@ -27,7 +27,9 @@ from abacist.core import (
     StatePredicate as P,
     WorldState,
     _apply_step,
+    counterfactual,
     plan,
+    propagate,
     settle_initial,
     simulate,
 )
@@ -187,6 +189,56 @@ class TestPlansReplayThroughTheSimulator(unittest.TestCase):
                 mismatches.append((case, "earliest", earliest_plan, earliest_sim))
         self.assertEqual(mismatches, [])
         self.assertGreater(stepped, 60)          # the check exercises plans that take steps
+
+
+class TestConflictsAndCounterfactualJudgeLikeThePlanner(unittest.TestCase):
+    """Write conflicts are judged on the values actually written; a counterfactual counts a goal
+    path as reachable only if the planner would accept it."""
+
+    def two_feeds(self) -> WorldState:
+        return WorldState(entities={"a": Entity("a", "n"), "b": Entity("b", "n"), "c": Entity("c", "n")},
+                          relations={"ab": Relation("ab", "a", "b", "feeds"), "cb": Relation("cb", "c", "b", "feeds")},
+                          vars={"one": 1, "src": 0})
+
+    def test_two_expressions_that_write_the_same_value_do_not_conflict(self):
+        rules = [PropagationRule("r_set", "set", "feeds", effects=[E("out", "set", 1)]),
+                 PropagationRule("r_ref", "ref", "feeds", effects=[E("out", "set_ref", "var.one")])]
+        self.assertEqual(propagate(self.two_feeds(), rules)["writeConflicts"], [])
+
+    def test_one_expression_that_writes_different_values_conflicts(self):
+        # Each firing first bumps src, then copies it: the two firings write 1 and then 2 to out.
+        rule = PropagationRule("bump_copy", "bump", "feeds",
+                               effects=[E("src", "add", 1), E("out", "set_ref", "var.src")])
+        conflicts = propagate(self.two_feeds(), [rule])["writeConflicts"]
+        self.assertEqual([c["ref"] for c in conflicts], ["out"])           # src only sums: no conflict
+        self.assertEqual(sorted(w["wrote"] for w in conflicts[0]["writers"] if w["op"] == "set_ref"), [1.0, 2.0])
+
+    def test_a_counterfactual_does_not_count_a_path_that_breaks_a_hard_constraint(self):
+        finish = Action("finish", "finish", "op", effects=[E("done", "set", True)])
+        goal = Goal("done", "done", [P("done", "eq", True)])
+        safe = [Constraint("safe", "safe", [P("safe", "eq", True)])]
+        start = WorldState(entities={"a": Entity("a", "n")}, vars={"safe": True, "done": False, "blocked": False})
+        # Unsafe after the intervention: the only goal path now breaks the hard constraint.
+        cf = counterfactual(start, E("safe", "set", False), [finish], [], safe, goal=goal, horizon=1,
+                            include_idle_branch=False)
+        self.assertEqual(cf["goalDelta"]["counterfactualReachableGoalPaths"], [])
+        self.assertTrue(cf["goalDelta"]["flipsReachability"])
+        self.assertTrue(cf["changedOutcome"])
+        self.assertFalse(plan(_with(start, safe=False), goal, [finish], [], safe,
+                              max_depth=1)["reachable"])
+        # Unreachable before and after: a violating path that disappears is not a flip.
+        gated = Action("finish", "finish", "op", [P("blocked", "eq", False)], [E("done", "set", True)])
+        unsafe = _with(start, safe=False)
+        cf2 = counterfactual(unsafe, E("blocked", "set", True), [gated], [], safe, goal=goal, horizon=1,
+                             include_idle_branch=False)
+        self.assertEqual(cf2["goalDelta"]["baselineReachableGoalPaths"], [])
+        self.assertFalse(cf2["goalDelta"]["flipsReachability"])
+
+
+def _with(state: WorldState, **vars) -> WorldState:
+    out = state.clone()
+    out.vars.update(vars)
+    return out
 
 
 if __name__ == "__main__":

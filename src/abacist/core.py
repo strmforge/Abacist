@@ -548,50 +548,29 @@ def propagate(
         if not hop_effects:
             break
 
-        # Detect same-hop write conflicts. Effects of one hop are applied in sorted
-        # (rule id, relation id) order, so when two firings write different values to the
-        # same reference the survivor depends only on identifier ordering. That ordering is
-        # kept for backward compatibility, but the conflict is reported instead of silently
-        # resolved. Pure `add` writes commute and identical writes agree, so neither is a conflict.
+        # Same-hop write conflicts. Effects of one hop are applied in sorted (rule id, relation
+        # id) order, so when two firings leave different values on one reference the survivor
+        # depends only on identifier ordering. That ordering is kept for backward compatibility,
+        # but the conflict is reported (after the hop, from the values actually written).
         # Writes are grouped per firing (rule, relation): the effects of one firing are an
         # ordered sequence chosen by the rule's author (e.g. "reset to 0, then add 1") and are
-        # never a conflict on their own. A conflict needs at least two firings whose write
-        # sequences to the same reference differ and are not all commuting `add`s.
+        # never a conflict on their own.
         writes_by_ref: dict[str, dict[tuple[str, str], list[tuple[str, Any]]]] = {}
         for rule, rel, bound_effs in hop_effects:
             for eff in bound_effs:
                 ref_key = eff.ref[4:] if eff.ref.startswith("var.") else eff.ref
                 writes_by_ref.setdefault(ref_key, {}).setdefault((rule.id, rel.id), []).append((eff.op, eff.value))
-        for ref_key in sorted(writes_by_ref):
-            firings = writes_by_ref[ref_key]
-            if len(firings) < 2:
-                continue
-            if all(op == "add" for seq in firings.values() for op, _ in seq):
-                continue
-            distinct_sequences = {
-                json.dumps([[op, val] for op, val in seq], sort_keys=True, ensure_ascii=False,
-                           default=_canonical_json_default)
-                for seq in firings.values()
-            }
-            if len(distinct_sequences) < 2:
-                continue
-            write_conflicts.append({
-                "hop": hop,
-                "ref": ref_key,
-                "writers": [
-                    {"ruleId": rid, "relationId": relid, "op": op, "value": val}
-                    for (rid, relid), seq in firings.items()
-                    for op, val in seq
-                ],
-                "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
-            })
 
         # Apply synchronously per hop so hop number strictly equals causal depth!
         any_state_change = False
+        written: dict[str, dict[tuple[str, str], Any]] = {}
         for rule, rel, bound_effs in hop_effects:
             before_sig = cur.canonical_signature()
             for eff in bound_effs:
                 eff.apply(cur)
+            for eff in bound_effs:
+                ref_key = eff.ref[4:] if eff.ref.startswith("var.") else eff.ref
+                written.setdefault(ref_key, {})[(rule.id, rel.id)] = _resolve_ref(cur, eff.ref)[1]
             after_sig = cur.canonical_signature()
             fired_pairs.add((rule.id, rel.id))
             changed = (after_sig != before_sig)
@@ -607,6 +586,35 @@ def propagate(
                 "relationKind": rel.kind,
                 "effects": [e.describe() for e in bound_effs],
                 "stateChanged": changed,
+            })
+
+        # A conflict: at least two firings of this hop left different values on one reference, so
+        # the survivor depends only on identifier order. Values, not write expressions, are compared:
+        # two expressions may write the same value, and one expression may write different values
+        # when an earlier firing changed what it reads. Sums and maxima do not depend on order.
+        for ref_key in sorted(writes_by_ref):
+            firings = writes_by_ref[ref_key]
+            if len(firings) < 2:
+                continue
+            ops = {op for seq in firings.values() for op, _ in seq}
+            if ops <= {"add", "add_ref"} or ops == {"max_ref"}:
+                continue
+            left = written.get(ref_key, {})
+            distinct_values = {
+                json.dumps(v, sort_keys=True, ensure_ascii=False, default=_canonical_json_default)
+                for v in left.values()
+            }
+            if len(distinct_values) < 2:
+                continue
+            write_conflicts.append({
+                "hop": hop,
+                "ref": ref_key,
+                "writers": [
+                    {"ruleId": rid, "relationId": relid, "op": op, "value": val, "wrote": left.get((rid, relid))}
+                    for (rid, relid), seq in firings.items()
+                    for op, val in seq
+                ],
+                "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
             })
 
         if not any_state_change:
@@ -1111,8 +1119,14 @@ def counterfactual(
 
     goal_delta = None
     if goal is not None:
-        base_sat = [b["actionPath"] for b in base_sim["branches"] if goal.is_satisfied(b["finalState"])]
-        alt_sat = [b["actionPath"] for b in alt_sim["branches"] if goal.is_satisfied(b["finalState"])]
+        def _reaches(b: dict[str, Any]) -> bool:
+            # As `plan` judges a path: the goal holds, no final hard constraint is violated and no
+            # path invariant was broken on the way (pending facts do not disqualify a path).
+            return (goal.is_satisfied(b["finalState"]) and bool(b["hardConstraintsOk"])
+                    and bool(b.get("pathInvariantsOk", True)))
+
+        base_sat = [b["actionPath"] for b in base_sim["branches"] if _reaches(b)]
+        alt_sat = [b["actionPath"] for b in alt_sim["branches"] if _reaches(b)]
         goal_delta = {
             "goalId": goal.id,
             "baselineReachableGoalPaths": base_sat,

@@ -410,6 +410,24 @@ class TestQuestions(unittest.TestCase):
         wi = what_if(w, [{"ref": "entity.a.approved", "value": True}], ["deployed"], max_depth=1)
         self.assertEqual(len(wi["startWriteConflicts"]["before"]), 1)
 
+    def test_start_conflicts_are_judged_on_the_values_written(self) -> None:
+        base = self._ready_world() + [claim("c-one", "var.one", 1, "observed", "config")]
+        same_value = base + [
+            {"kind": "rule", "id": "r_set", "relation_type": "feeds", "settle": True, "effects": [["var.out", "set", 1]]},
+            {"kind": "rule", "id": "r_ref", "relation_type": "feeds", "settle": True,
+             "effects": [["var.out", "set_ref", "var.one"]]},
+        ]
+        self.assertNotIn("startWriteConflicts", check_now(build(same_value)))
+        # The same copy expression, after each rule set its own source: out is written 1, then 2.
+        same_expression = base + [
+            {"kind": "rule", "id": "r1", "relation_type": "feeds", "settle": True,
+             "effects": [["var.src", "set", 1], ["var.out", "set_ref", "var.src"]]},
+            {"kind": "rule", "id": "r2", "relation_type": "feeds", "settle": True,
+             "effects": [["var.src", "set", 2], ["var.out", "set_ref", "var.src"]]},
+        ]
+        refs = {c["ref"] for c in check_now(build(same_expression))["startWriteConflicts"]}
+        self.assertEqual(refs, {"src", "out"})
+
     def test_a_settling_rule_that_contradicts_the_record_is_reported(self) -> None:
         w = self._ready_world() + [
             claim("c-ready", "entity.b.ready", False, "observed", "status page says not ready"),
