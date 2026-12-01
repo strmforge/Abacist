@@ -140,13 +140,18 @@ def enumerate_joint_steps(
     }
 
 
-def _apply_joint(state: WorldState, chosen: tuple[Action, ...], prop_rules, constraints, max_hops):
+def _apply_joint_actions(state: WorldState, chosen: tuple[Action, ...]) -> WorldState:
+    """Advance one tick and apply the joint actions, before the rules run."""
     nxt = state.clone()
     nxt.clock.advance(1)
     for act in sorted(chosen, key=lambda a: (a.actor, a.id)):
         for eff in act.effects:
             eff.apply(nxt)
-    prop = propagate(nxt, prop_rules, max_hops=max_hops)
+    return nxt
+
+
+def _apply_joint(state: WorldState, chosen: tuple[Action, ...], prop_rules, constraints, max_hops):
+    prop = propagate(_apply_joint_actions(state, chosen), prop_rules, max_hops=max_hops)
     return prop["finalState"], prop, check(prop["finalState"], constraints)
 
 
@@ -309,7 +314,8 @@ def plan_concurrent(
     Each plan reports missing hard facts, its own `writeConflicts`, and the first hard
     path-invariant violation depth. All three include evidence from tick 0. Relaxed search
     can return a goal reached with known violations as `reachable_relaxed_constraints`.
-    `max_joint_steps` limits the legal joint steps enumerated per state.
+    `max_joint_steps` limits the legal joint steps enumerated per state. Either
+    `stateBudgetTruncated` or `jointStepEnumerationTruncated` can set `truncated`.
     """
     init_prop = settle_initial(initial_state, prop_rules, max_hops=max_hops)
     init_chk = check(init_prop["finalState"], constraints)
@@ -319,7 +325,8 @@ def plan_concurrent(
     init_conflicts = _step_write_conflicts(init_prop["writeConflicts"], 0)
     if require_hard_constraints and init_bad:
         return {**base, "reachable": False, "plans": [], "provenPlans": [], "minTicks": None, "minProvenTicks": None,
-                "statesExpanded": 0, "truncated": False, "jointStepEnumerationTruncated": False,
+                "statesExpanded": 0, "truncated": False, "stateBudgetTruncated": False,
+                "jointStepEnumerationTruncated": False,
                 "provenReachable": False, "writeConflictSteps": 0,
                 "reachabilityStatus": "undetermined_rule_order" if init_conflicts else "unreachable",
                 "dependsOnRuleOrder": bool(init_conflicts),
@@ -388,6 +395,7 @@ def plan_concurrent(
         if allow_wait_tick:
             choices.append(())
         for chosen in choices:
+            _checkpoint()
             nxt, prop, chk = _apply_joint(st, chosen, prop_rules, constraints, max_hops)
             step_conflicts = prop["writeConflicts"]
             new_conflicts = path_conflicts
@@ -451,7 +459,8 @@ def plan_concurrent(
             "plans": plans, "provenPlans": proven_plans,
             "reachabilityStatus": status, "writeConflictSteps": conflict_steps,
             "dependsOnRuleOrder": depends_on_rule_order, "provenReachable": bool(proven_plans),
-            "statesExpanded": expanded, "truncated": truncated, "jointStepEnumerationTruncated": joint_truncated,
+            "statesExpanded": expanded, "truncated": truncated, "stateBudgetTruncated": state_truncated,
+            "jointStepEnumerationTruncated": joint_truncated,
             "failureReasonCodes": codes}
 
 

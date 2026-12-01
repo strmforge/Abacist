@@ -13,6 +13,7 @@ import unittest
 from pathlib import Path
 
 from abacist.cli import main
+from test_concurrent_evidence import parallel_release_world
 from test_ledger import migration_world
 
 SRC = str(Path(__file__).resolve().parents[1] / "src")
@@ -89,12 +90,29 @@ class TestCli(unittest.TestCase):
             (("record", h), "not json", "not valid JSON"),
             (("ask", h, "nosuchgoal"), "", "no goal"),
             (("ask", h), "", "goal id or --when"),
+            (("ask-concurrent", h, "migrated", "--max-joint-steps", "0"), "", "max_joint_steps"),
             (("what-if", h, "--changes", "[1]", "--goals", "[]"), "", "each change"),
         ):
             with self.subTest(argv=argv):
                 code, out = cli("--root", self.root, *argv, stdin=stdin)
                 self.assertEqual(code, 1)
                 self.assertIn(needle, out["error"])
+
+    def test_concurrent_search_distinguishes_the_two_budget_limits(self) -> None:
+        h = self.new(parallel_release_world())
+        command = ("--root", self.root, "ask-concurrent", h, "deployed", "--max-ticks", "2")
+        code, proven = cli(*command)
+        self.assertEqual((code, proven["minTicks"], proven["minProvenTicks"]), (0, 1, 2))
+        self.assertFalse(proven["search"]["truncated"])
+        code, joint_cut = cli(*command, "--max-joint-steps", "1")
+        self.assertEqual((code, joint_cut["answer"]), (0, "undetermined"))
+        self.assertEqual(joint_cut["reachabilityStatus"], "undetermined_truncated")
+        self.assertTrue(joint_cut["search"]["jointStepEnumerationTruncated"])
+        self.assertFalse(joint_cut["search"]["stateBudgetTruncated"])
+        code, state_cut = cli(*command, "--max-states", "1")
+        self.assertEqual((code, state_cut["minTicks"], state_cut["minProvenTicks"]), (0, 1, None))
+        self.assertTrue(state_cut["search"]["stateBudgetTruncated"])
+        self.assertFalse(state_cut["search"]["jointStepEnumerationTruncated"])
 
     def test_max_seconds_stops_a_long_search(self) -> None:
         h = self.new(counters())

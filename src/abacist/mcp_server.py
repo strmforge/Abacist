@@ -38,7 +38,7 @@ from .world import EVIDENCE
 __all__ = ["GetSkillParams", "ListSkillsParams", "SKILLS_DIR", "SKILLS_ID", "SEARCH_TOOLS", "Skill",
            "SkillsExtension", "create_server", "load_skills", "main"]
 
-SEARCH_TOOLS = {"ask_reachable", "ask_without", "ask_what_if", "simulate"}
+SEARCH_TOOLS = {"ask_reachable", "ask_concurrent", "ask_without", "ask_what_if", "simulate"}
 SKILLS_ID = "io.modelcontextprotocol/skills"
 INVALID_PARAMS = -32602
 
@@ -176,6 +176,18 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
                             wait_seconds: float = 20) -> dict[str, Any]:
         return await search("ask_reachable", lambda: svc.ask_reachable(
             world, goal, max_depth, max_states, require_proven, without_actors), wait_seconds)
+
+    @server.tool(description=(
+        "Find the earliest tick at which a goal can be reached when different actors can act together. "
+        "`goal` is a goal id or {'when': [[ref, op, value], ...]}. Reports the earliest goal witness, "
+        "the earliest proven plan and its evidence, and any faster plan still needing checks. "
+        "`max_joint_steps` limits legal combinations per state. Truncated searches report the minima "
+        "among routes found." + WAIT_DOC))
+    async def ask_concurrent(world: str, goal: str | dict[str, Any], max_ticks: int = 6, max_states: int = 20_000,
+                             max_joint_steps: int = 4096, without_actors: list[str] | None = None,
+                             wait_seconds: float = 20) -> dict[str, Any]:
+        return await search("ask_concurrent", lambda: svc.ask_concurrent(
+            world, goal, max_ticks, max_states, max_joint_steps, without_actors), wait_seconds)
 
     @server.tool(description=(
         "Does the goal still come about if one actor does nothing? Re-plans with that actor's actions "

@@ -28,8 +28,9 @@ what they showed and checks plans against it. Read abacist-basics first.
   path constraints. The plan is an order that never breaks them, or the gaps say why none exists.
 - Is it safe to delete X: goal "X deleted" with an invariant over its callers. If the answer
   rests on `absent` or `assumed` facts, the caller list was never checked.
-- Two agents at once: give each agent's steps its `actor`, then `simulate` with
-  `concurrent=true`. Steps that write what the other reads cannot share a step.
+- Two agents at once: give each agent's steps its `actor`. Use `ask_concurrent` to find
+  the earliest proven tick, or `simulate` with `concurrent=true` to explore branches.
+  Steps that write what the other reads cannot share a tick.
 - Impact of a change: `ask_what_if` with the changed field; read `constraintChanges`.
 
 ## Keep it small

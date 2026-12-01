@@ -1,0 +1,45 @@
+# Changelog
+
+## 0.1.0 (unreleased)
+
+### Ledger behavior
+
+- Rules now run after each step by default. Add `"settle": true` for a standing rule
+  that also runs at the recorded start. Settling effects must assign values. Planning,
+  simulation and constraint checks use the same starting state.
+- The engine reports a write conflict when changing the execution order of rule firings
+  in the same round changes a field's value. Conflicts include the values actually written.
+  `orderVerified: false` marks a group whose order check exhausted its budget.
+  Equality follows JSON values. Relation weights are compared without rounding.
+
+### Answers
+
+- `startOverwrites` lists recorded values replaced by a settling rule.
+  `startWriteConflicts` lists conflicts during settlement. `dependsOnRuleOrder` identifies
+  results that can depend on rule ordering. `planWriteConflicts` includes the step, hop,
+  writes and verification flag for the shown plan. Simulations count affected branches in
+  `branchesWithWriteConflicts`. Search results count affected steps in `writeConflictSteps`.
+  Python counterfactuals also report the flag in `goalDelta`, and Python plans can report
+  `unknown_rule_order` when conflicts leave hard-constraint proof uncertain.
+- Concurrent planning keeps searching past an early conditional witness for a proven
+  route. `minTicks` and `minProvenTicks` distinguish the two minima. The Python API adds
+  `provenPlans`, `firstInvariantViolationDepth` and `reachable_relaxed_constraints` for
+  witnesses that depend on allowing known hard violations. The state and joint-step budgets
+  have separate flags, `stateBudgetTruncated` and `jointStepEnumerationTruncated`.
+- The thirteenth MCP tool, `ask_concurrent`, and `abacist ask-concurrent` expose concurrent
+  planning with a shared answer. `provenReachable` and `reachabilityStatus` describe proof
+  under the recorded model. The `plan` groups actions by tick. `fasterUnprovenPlan` includes
+  the gaps and evidence for a faster conditional route when one is found.
+
+### Interfaces
+
+- The `abacist` CLI reads and writes the same ledgers as MCP and emits JSON answers.
+  `--max-seconds` stops a foreground search cooperatively.
+- Long MCP searches can return a job id after `wait_seconds`. Use `job_status` to retrieve
+  the answer and `job_cancel` to stop the search. Servers also support native MCP tasks
+  when the client requests them. Jobs and tasks end with the server process.
+
+## 0.1.0.dev0
+
+Initial public source version with the Python planning and simulation engine, a revisioned
+ledger, MCP tools for recording and querying worlds, and usage guides.

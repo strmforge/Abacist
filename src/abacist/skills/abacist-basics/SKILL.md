@@ -5,8 +5,8 @@ description: How to use the Abacist tools - record facts with their evidence, de
 
 # Abacist basics
 
-Abacist is a ledger plus a search engine. You put facts and rules in; it answers what can
-happen, what is missing, and what each answer rests on. It never fills a gap for you.
+Abacist exposes 13 MCP tools. You put facts and rules in; it answers what can happen,
+what is missing, and what each answer rests on. It never fills a gap for you.
 
 ## 1. Open or create a world
 
@@ -79,6 +79,13 @@ so with a `closed` entry and the search you did:
 - `ask_reachable(world, goal)`: answer, plan, `dependsOn` (weakest fact first), `basis`,
   `missingFacts`, `contested`. `dependsOn` includes facts that propagation rules test;
   values those rules actually produced are listed under `derived`.
+- `ask_concurrent(world, goal)` reports earliest reachable `minTicks` and earliest proven
+  `minProvenTicks` when different actors can act in the same tick. Read the actions grouped
+  by tick in `plan.steps`, and check `fasterUnprovenPlan` for a faster route that still needs
+  facts or conflict resolution. A proven plan may rely on reported facts in `dependsOn`.
+  `max_joint_steps` caps legal combinations per state. If `search.truncated` is true, the
+  two tick counts apply only to routes found. See `search.stateBudgetTruncated` and
+  `search.jointStepEnumerationTruncated` for which limits were reached.
 - `ask_without(world, goal, actor)`: does it still happen if this actor does nothing?
 - `ask_what_if(world, changes, goals)`: what changes if some facts were different.
 - `check_constraints(world)`: what holds now.
@@ -99,8 +106,9 @@ slot and the queue are taken: wait a little and try again, or cancel a search yo
 need.
 
 Without MCP, the `abacist` command does the same work (`abacist --help`): for example
-`abacist record <world> entries.json`, `abacist ask <world> <goal>`; it prints JSON, and
-`--max-seconds` limits a search.
+`abacist record <world> entries.json`, `abacist ask <world> <goal>`, or
+`abacist ask-concurrent <world> <goal> --max-ticks 3 --max-joint-steps 4096`. It prints JSON,
+and `--max-seconds` limits a foreground search.
 
 ## 5. Report honestly
 

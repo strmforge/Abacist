@@ -69,10 +69,10 @@ if Client is not None:
                 await asyncio.sleep(0.05)
 
 
-def grid(k: int = 12) -> list[dict[str, Any]]:
-    """Three counters that can move up and down: a search that takes as long as its budget."""
+def grid(k: int = 12, axes: str = "xyz") -> list[dict[str, Any]]:
+    """Counters that can move up and down: a search that takes as long as its budget."""
     e: list[dict[str, Any]] = []
-    for v in "xyz":
+    for v in axes:
         e.append({"kind": "claim", "id": f"c{v}", "ref": f"var.{v}", "value": 0, "evidence": "observed", "source": "start"})
         e.append({"kind": "action", "id": f"{v}_up", "pre": [[f"var.{v}", "lt", k]],
                   "effects": [[f"var.{v}", "add", 1]], "repeatable": True})
@@ -245,6 +245,37 @@ class TestTasks(unittest.TestCase):
         self.assertEqual(out["stopped"]["status"], "cancelled")
         self.assertEqual(out["later"]["searchSteps"], out["stopped"]["searchSteps"])   # no more work done
         self.assertNotIn("result", out["stopped"])
+
+    def test_concurrent_search_cancels_and_releases_its_job_slot(self) -> None:
+        entries = grid(40, "xyzuv")
+        for entry in entries:
+            if entry["kind"] == "action":
+                entry["actor"] = entry["id"].split("_", 1)[0]
+        server = create_server(Store(self.root), max_running=1)
+
+        async def go():
+            async with Client(server) as c:
+                h0 = payload(await c.call_tool("world_new", {"title": "parallel counters"}))["world"]
+                h = payload(await c.call_tool("world_record", {"world": h0, "entries": entries}))["world"]
+                args = {"world": h, "goal": "never"}
+                handed = payload(await c.call_tool("ask_concurrent", {**args, "max_ticks": 50,
+                                                                      "max_states": 2_000_000, "wait_seconds": 0}))
+                self.assertEqual(handed["tool"], "ask_concurrent")
+                job = {"job": handed["job"]}
+                working = payload(await c.call_tool("job_status", job))
+                self.assertEqual(working["status"], "working")
+                self.assertGreater(working["searchSteps"], 0)
+                await c.call_tool("job_cancel", job)
+                while (stopped := payload(await c.call_tool("job_status", job)))["status"] == "working":
+                    await asyncio.sleep(0.02)
+                self.assertEqual(stopped["status"], "cancelled")
+                self.assertNotIn("result", stopped)
+                after = payload(await c.call_tool("ask_concurrent", {**args, "max_ticks": 0}))
+                self.assertEqual(after["answer"], "not_within_depth")
+                later = payload(await c.call_tool("job_status", job))
+                self.assertEqual(later["searchSteps"], stopped["searchSteps"])
+
+        run(asyncio.wait_for(go(), timeout=10))
 
     def test_a_full_server_queues_then_refuses_instead_of_blocking(self) -> None:
         # Several agents share one server: searches beyond the running limit wait in line and

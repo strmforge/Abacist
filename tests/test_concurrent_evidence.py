@@ -4,8 +4,11 @@ import unittest
 
 from abacist import (
     Action, Constraint, Entity, Goal, PropagationRule, Relation,
-    StateEffect as E, StatePredicate as P, WorldState, plan_concurrent,
+    SearchCancelled, StateEffect as E, StatePredicate as P, WorldState, build,
+    plan_concurrent, search_guard,
 )
+from abacist.queries import reachable_concurrent
+from test_ledger import claim
 
 
 GOAL = Goal("done", "done", [P("done", "eq", True)])
@@ -25,6 +28,27 @@ def put(name, field, value, tick, *conditions):
     return PropagationRule(name, name, "link",
                            source_conditions=[P("clock.tick", "eq", tick), *conditions],
                            effects=[E(field, "set", value)], settle=tick == 0)
+
+
+def parallel_release_world():
+    return [
+        {"kind": "entity", "id": "api", "type": "service"},
+        {"kind": "entity", "id": "worker", "type": "service"},
+        {"kind": "relation", "id": "compat", "type": "link", "source": "api", "target": "worker"},
+        claim("c_owner", "var.owner_report", True, "reported", "worker owner reported compatibility"),
+        {"kind": "action", "id": "deploy_api", "actor": "api", "pre": [["clock.tick", "eq", 0]],
+         "effects": [["var.api_ready", "set", True]]},
+        {"kind": "action", "id": "deploy_worker", "actor": "worker", "pre": [["clock.tick", "eq", 0]],
+         "effects": [["var.worker_ready", "set", True]]},
+        {"kind": "action", "id": "request_check", "actor": "release", "pre": [["clock.tick", "eq", 1],
+         ["var.api_ready", "eq", True], ["var.worker_ready", "eq", True]],
+         "effects": [["var.check_requested", "set", True]]},
+        {"kind": "rule", "id": "check_compat", "relation_type": "link",
+         "source_when": [["clock.tick", "eq", 2], ["var.check_requested", "eq", True]],
+         "effects": [["var.compatible", "set_ref", "var.owner_report"]]},
+        {"kind": "constraint", "id": "compatible", "when": [["var.compatible", "eq", True]]},
+        {"kind": "goal", "id": "deployed", "when": [["var.api_ready", "eq", True], ["var.worker_ready", "eq", True]]},
+    ]
 
 
 class ConcurrentEvidenceTests(unittest.TestCase):
@@ -111,6 +135,67 @@ class ConcurrentEvidenceTests(unittest.TestCase):
         self.assertFalse(full["truncated"])
         self.assertFalse(full["jointStepEnumerationTruncated"])
         self.assertEqual(full["minProvenTicks"], 1)
+
+    def test_guard_is_checked_when_applying_joint_steps(self):
+        steps = 0
+
+        def guard(n):
+            nonlocal steps
+            steps += n
+            if steps == 5:  # one dequeued state, three combinations, then the first joint step
+                raise SearchCancelled("cancel joint rollout")
+
+        with search_guard(guard), self.assertRaisesRegex(SearchCancelled, "cancel joint rollout"):
+            plan_concurrent(world(), GOAL, [act("a"), act("b")], [], [], max_ticks=1)
+
+
+class ConcurrentQueryTests(unittest.TestCase):
+    def test_earliest_proven_plan_traces_rules_at_joint_tick_boundaries(self):
+        answer = reachable_concurrent(build(parallel_release_world()), "deployed", max_ticks=2)
+        self.assertEqual((answer["answer"], answer["minTicks"], answer["minProvenTicks"]), ("yes", 1, 2))
+        self.assertTrue(answer["provenReachable"])
+        self.assertEqual([[a["action"] for a in s["actions"]] for s in answer["plan"]["steps"]],
+                         [["deploy_api", "deploy_worker"], ["request_check"]])
+        self.assertEqual(answer["basis"], "depends_on_reports")
+        self.assertEqual(answer["dependsOn"][0]["ref"], "var.owner_report")
+        self.assertEqual(answer["dependsOn"][0]["sources"][0]["claim"], "c_owner")
+        self.assertEqual(answer["derived"], [{"ref": "var.compatible", "producedBy": ["check_compat@compat"]}])
+        faster = answer["fasterUnprovenPlan"]
+        self.assertEqual(len(faster["steps"]), 1)
+        self.assertIn("var.compatible", faster["pendingHardFacts"][0])
+        self.assertNotIn("var.owner_report", [f["ref"] for f in faster["dependsOn"]])
+
+    def test_start_and_faster_route_keep_full_rule_conflicts(self):
+        entries = parallel_release_world()[:3] + [
+            claim("c_marker", "var.marker", 0),
+            {"kind": "goal", "id": "done", "when": [["var.done", "eq", True]]},
+            {"kind": "action", "id": "shortcut", "pre": [["clock.tick", "eq", 0]],
+             "effects": [["var.risk", "set", True], ["var.done", "set", True]]},
+            {"kind": "action", "id": "prepare", "pre": [["clock.tick", "eq", 0]],
+             "effects": [["var.prepared", "set", True]]},
+            {"kind": "action", "id": "finish", "pre": [["var.prepared", "eq", True]],
+             "effects": [["var.done", "set", True]]},
+        ]
+        rules = [{"kind": "rule", "id": rid, "relation_type": "link", "effects": [["var.marker", "set", n]]}
+                 for n, rid in enumerate(("a_rule", "z_rule"), 1)]
+        later = [{**r, "source_when": [["var.risk", "eq", True]]} for r in rules]
+        answer = reachable_concurrent(build(entries + later), "done", max_ticks=2)
+        self.assertFalse(answer["dependsOnRuleOrder"])
+        self.assertEqual((answer["minTicks"], answer["minProvenTicks"]), (1, 2))
+        faster = answer["fasterUnprovenPlan"]
+        self.assertTrue(faster["dependsOnRuleOrder"])
+        conflict, = faster["planWriteConflicts"]
+        self.assertEqual((conflict["step"], conflict["hop"], conflict["ref"]), (1, 1, "var.marker"))
+        self.assertTrue(conflict["orderVerified"])
+        self.assertEqual([w["wrote"] for w in conflict["writers"]], [1, 2])
+
+        start = [{**r, "settle": True, "source_when": [["clock.tick", "eq", 0]]} for r in rules]
+        settled = reachable_concurrent(build(entries + start), "done", max_ticks=1)
+        self.assertTrue(settled["dependsOnRuleOrder"])
+        self.assertIsNone(settled["minProvenTicks"])
+        self.assertEqual(settled["startOverwrites"], [{"ref": "var.marker", "recorded": 0, "derived": 2}])
+        self.assertEqual(settled["startWriteConflicts"][0]["ref"], "var.marker")
+        self.assertEqual([w["wrote"] for w in settled["startWriteConflicts"][0]["writers"]], [1, 2])
 
 
 if __name__ == "__main__":

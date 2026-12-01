@@ -9,6 +9,7 @@ is actually known. Abacist does the second part. You record facts together with 
 evidence, describe what can be done and what must stay true, and ask:
 
 - Can this goal be reached from what is known? By which steps?
+- What is the earliest tick at which several actors can reach a goal together?
 - What does that answer rest on, and how solid is each fact?
 - Which facts are missing, and which sources contradict each other?
 - Does it still happen if one actor does nothing? What if a fact were different?
@@ -27,6 +28,7 @@ pip install "abacist[mcp]"   # adds the MCP server `abacist-mcp` (uses the offic
 ```
 
 Python 3.10 or later. Until the first release, install from a clone with `pip install -e ".[mcp]"`.
+See [CHANGELOG.md](CHANGELOG.md) for changes since the initial public source version.
 
 ## A small example
 
@@ -65,7 +67,7 @@ a decision with unknown facts.
 | `yes_if_facts` | a plan exists, but facts its hard constraints need are not recorded |
 | `not_within_depth` | no plan within the search depth; deeper plans were not searched |
 | `no` | the starting state already breaks a hard invariant |
-| `undetermined` | the search budget ran out; nothing is known either way |
+| `undetermined` | a budget cut the search short, or the concurrent search found no route and encountered rule-order conflicts |
 
 | basis | meaning |
 |---|---|
@@ -115,7 +117,31 @@ something fills it later on the path; an `exists` or `missing` test always count
 whose relation stayed inactive was never tested, so only that relation's `active` field
 matters. Values the rules actually produced are listed under `derived`.
 
-### Concurrent planning in Python
+### Concurrent planning
+
+Use the MCP tool `ask_concurrent(world, goal)` or `abacist ask-concurrent <handle> <goal>`
+to find the earliest tick that a goal can be reached. Each tick lets different actors take
+one action each when those actions can safely run together. Use `max_ticks` (default 6),
+`max_states` (default 20,000) and `max_joint_steps` (default 4096 per state) to bound the search.
+The CLI accepts `--max-ticks`, `--max-states` and `--max-joint-steps`.
+
+`minTicks` is the earliest tick with a goal witness. `minProvenTicks` is the earliest tick
+with a witness whose hard constraints are satisfied in their required scope and whose rules
+have no write conflicts. A missing witness is `null`. The main `plan` shows the earliest
+proven route if one was found, with actions grouped by tick. Otherwise it shows an earliest
+conditional route when available. A faster conditional route alongside a proven one appears
+under `fasterUnprovenPlan`, with `pendingHardFacts` and any `planWriteConflicts` explaining
+what needs checking. `dependsOnRuleOrder` describes the main answer and is also reported for
+the faster route when present. Conflicts and overwritten values at tick 0 are shared by all
+routes and reported under `startWriteConflicts` and `startOverwrites` when present.
+
+Each shown route has its own `basis` and `dependsOn` evidence. A proven route can have
+`basis: "depends_on_reports"` when it relies on a reported fact. The `search` object separates
+`stateBudgetTruncated` from `jointStepEnumerationTruncated`. Either sets `search.truncated`.
+When truncated, tick counts apply to the witnesses found. With no witness, the answer is
+`undetermined` with `reachabilityStatus: "undetermined_truncated"`.
+
+#### Python API
 
 `plan_concurrent()` searches by tick and reports the earliest goal witness in `minTicks`
 and the earliest proven witness in `minProvenTicks`. It keeps searching for proof when an
@@ -134,6 +160,7 @@ are checked at the goal witness.
 
 `max_joint_steps` limits the number of legal joint steps examined per state (default 4096).
 When the limit omits combinations, `jointStepEnumerationTruncated` and `truncated` are true.
+When the state budget cuts the search short, `stateBudgetTruncated` and `truncated` are true.
 If no goal witness was found, the planner reports `undetermined_truncated` with
 `joint_step_budget_truncated`. With either search budget exhausted, reported minima apply
 to the routes found.
@@ -159,8 +186,8 @@ abacist-mcp --root ./worlds
 ```
 
 It speaks MCP over stdio (protocol 2026-07-28, with fallback for older clients through the
-SDK) and exposes twelve tools: `world_new`, `world_list`, `world_record`, `world_show`,
-`ask_reachable`, `ask_without`, `ask_what_if`, `check_constraints`, `simulate`,
+SDK). The thirteen tools are `world_new`, `world_list`, `world_record`, `world_show`,
+`ask_reachable`, `ask_concurrent`, `ask_without`, `ask_what_if`, `check_constraints`, `simulate`,
 `job_status`, `job_cancel`, `abacist_guide`. Everything works with plain tool calls, so any
 MCP client can use all of it; two MCP extensions improve it where the client supports them.
 
@@ -169,7 +196,7 @@ MCP client can use all of it; two MCP extensions improve it where the client sup
 through the MCP Skills extension (`io.modelcontextprotocol/skills`), for hosts that load
 skills on demand.
 
-**Long searches.** The search tools (`ask_reachable`, `ask_without`, `ask_what_if`,
+**Long searches.** The search tools (`ask_reachable`, `ask_concurrent`, `ask_without`, `ask_what_if`,
 `simulate`) take `wait_seconds` (default 20). A search still running after that long returns
 `{"job": <id>, "status": "working"}` instead of its answer and keeps running in the
 background; `job_status` reports its progress and, when it has finished, the answer exactly
@@ -198,8 +225,8 @@ Example client configuration (adjust to your host):
 
 ### Tested hosts
 
-What was actually run, on 2026-11-30. Other MCP clients should work through the plain tools,
-but have not been tried.
+These counts describe the runs on 2026-11-30. Those builds listed ten or twelve tools.
+The current server lists thirteen, including `ask_concurrent`.
 
 | Host | Protocol | Tools called / listed | Guides | Long searches |
 |---|---|---|---|---|
@@ -226,6 +253,7 @@ abacist --root ./worlds new "release"                    # {"world": "release-..
 abacist --root ./worlds record <handle> entries.json     # or "-" to read stdin
 abacist --root ./worlds ask <handle> migrated
 abacist --root ./worlds ask <handle> --when '[["entity.db.schema", "eq", 2]]'
+abacist --root ./worlds ask-concurrent <handle> migrated --max-ticks 3 --max-joint-steps 4096
 abacist --root ./worlds what-if <handle> --changes @changes.json --goals '["migrated"]'
 abacist --root ./worlds check <handle>
 abacist --root ./worlds simulate <handle> --horizon 3

@@ -3,15 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 try:
-    from mcp import Client
+    from mcp import Client, StdioServerParameters
 except ImportError:  # pragma: no cover - optional dependency
     Client = None
 
+from test_concurrent_evidence import parallel_release_world
 from test_ledger import migration_world
 
 if Client is not None:
@@ -41,8 +46,11 @@ class TestServer(unittest.TestCase):
                 return (await c.list_tools()).tools
         tools = run(go())
         names = {t.name for t in tools}
-        self.assertTrue({"world_new", "world_record", "ask_reachable", "ask_what_if", "ask_without",
-                         "check_constraints", "simulate", "world_show", "world_list", "abacist_guide"} <= names)
+        self.assertEqual({"world_new", "world_record", "ask_reachable", "ask_concurrent", "ask_what_if", "ask_without",
+                          "check_constraints", "simulate", "world_show", "world_list", "abacist_guide", "job_status",
+                          "job_cancel"}, names)
+        concurrent = next(t for t in tools if t.name == "ask_concurrent")
+        self.assertTrue({"max_joint_steps", "wait_seconds"} <= concurrent.input_schema["properties"].keys())
         non_ascii = re.compile("[^" + chr(0) + "-" + chr(127) + "]")
         for t in tools:
             self.assertFalse(non_ascii.search(t.description or ""), t.name)
@@ -90,6 +98,30 @@ class TestServer(unittest.TestCase):
         self.assertTrue(text.startswith("---\nname: abacist-basics"))
         self.assertIn("abacist-code-changes", index)
         self.assertIn(SKILLS_ID, (caps.extensions or {}))
+
+
+@unittest.skipIf(Client is None, "mcp SDK not installed")
+class TestStdio(unittest.TestCase):
+    def test_concurrent_tool_matches_cli_on_the_same_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+            server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "abacist.mcp_server", "--root", root],
+                                           env=source_env)
+
+            async def go():
+                async with Client(server, read_timeout_seconds=10) as c:
+                    h0 = payload(await c.call_tool("world_new", {"title": "parallel release"}))["world"]
+                    rec = payload(await c.call_tool("world_record", {"world": h0, "entries": parallel_release_world()}))
+                    return payload(await c.call_tool("ask_concurrent", {"world": rec["world"], "goal": "deployed",
+                                                                        "max_ticks": 2, "max_joint_steps": 3}))
+
+            mcp_answer = run(go())
+            cli = subprocess.run([sys.executable, "-B", "-m", "abacist.cli", "--root", root,
+                                  "ask-concurrent", mcp_answer["world"], "deployed", "--max-ticks", "2",
+                                  "--max-joint-steps", "3"], capture_output=True, check=True, timeout=10,
+                                 env={**os.environ, **source_env})
+        self.assertEqual(json.loads(cli.stdout), mcp_answer)
+        self.assertEqual((mcp_answer["minTicks"], mcp_answer["minProvenTicks"]), (1, 2))
 
 
 @unittest.skipIf(Client is None, "mcp SDK not installed")

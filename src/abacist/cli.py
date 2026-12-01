@@ -7,6 +7,7 @@ JSON object (or, for `guide`, the guide text) on standard output:
     abacist record <handle> entries.json          (or "-" to read the entries from stdin)
     abacist ask <handle> migrated
     abacist ask <handle> --when '[["entity.db.schema", "eq", 2]]'
+    abacist ask-concurrent <handle> migrated --max-ticks 3
     abacist what-if <handle> --changes @changes.json --goals '["migrated"]'
 
 Arguments that take JSON accept the text itself or "@file". Exit status: 0 on success; 1 when
@@ -75,11 +76,11 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--section", default="summary", choices=["summary", "claims", "entries"])
     s.add_argument("--prefix", default="", help="with --section claims: only refs starting with this")
 
-    def search_opts(s: argparse.ArgumentParser, goal: bool = True) -> None:
+    def search_opts(s: argparse.ArgumentParser, goal: bool = True, *, depth_arg: str = "--max-depth") -> None:
         if goal:
             s.add_argument("goal", nargs="?", help="goal id (or use --when)")
             s.add_argument("--when", help="ad-hoc goal: JSON list of [ref, op, value], or @file")
-        s.add_argument("--max-depth", type=int, default=6)
+        s.add_argument(depth_arg, type=int, default=6)
         s.add_argument("--max-states", type=int, default=20_000)
         s.add_argument("--max-seconds", type=float, help="stop the search after this many seconds")
 
@@ -87,6 +88,11 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("world")
     search_opts(s)
     s.add_argument("--require-proven", action="store_true")
+    s.add_argument("--without", nargs="*", default=[], metavar="ACTOR", help="leave these actors out")
+    s = sub.add_parser("ask-concurrent", help="find the earliest goal and proven plans with simultaneous actions")
+    s.add_argument("world")
+    search_opts(s, depth_arg="--max-ticks")
+    s.add_argument("--max-joint-steps", type=int, default=4096, help="limit legal combinations per state")
     s.add_argument("--without", nargs="*", default=[], metavar="ACTOR", help="leave these actors out")
     s = sub.add_parser("without", help="does the goal still happen if one actor does nothing")
     s.add_argument("world")
@@ -132,6 +138,9 @@ def run(args: argparse.Namespace, svc: Service) -> Any:
         if c == "ask":
             return svc.ask_reachable(args.world, _goal(args), args.max_depth, args.max_states,
                                      args.require_proven, args.without)
+        if c == "ask-concurrent":
+            return svc.ask_concurrent(args.world, _goal(args), args.max_ticks, args.max_states,
+                                      args.max_joint_steps, args.without)
         if c == "without":
             return svc.ask_without(args.world, _goal(args), args.actor, args.max_depth, args.max_states)
         if c == "what-if":

@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from .queries import check_now, reachable, simulate_summary, what_if, without_actor
+from .queries import check_now, reachable, reachable_concurrent, simulate_summary, what_if, without_actor
 from .store import StaleRevision, Store, UnknownWorld
 from .world import Built, WorldError, build
 
@@ -130,6 +130,19 @@ class Service:
         handle, _, built = self.open_world(world)
         out = self._answer(reachable, built, goal, require_proven=require_proven,
                            without_actors=without_actors or [], **self.bounded(max_depth, max_states))
+        return {"world": handle, **out}
+
+    def ask_concurrent(self, world: str, goal: str | dict[str, Any], max_ticks: int = 6, max_states: int = 20_000,
+                       max_joint_steps: int = 4096, without_actors: list[str] | None = None) -> dict[str, Any]:
+        if not 0 <= max_ticks <= 50:
+            raise UsageError("max_ticks must be between 0 and 50")
+        if not 1 <= max_states <= 2_000_000:
+            raise UsageError("max_states must be between 1 and 2,000,000")
+        if max_joint_steps < 1:
+            raise UsageError("max_joint_steps must be at least 1")
+        handle, _, built = self.open_world(world)
+        out = self._answer(reachable_concurrent, built, goal, max_ticks=max_ticks, max_states=max_states,
+                           max_joint_steps=max_joint_steps, without_actors=without_actors or [])
         return {"world": handle, **out}
 
     def ask_without(self, world: str, goal: str | dict[str, Any], actor: str, max_depth: int = 6,

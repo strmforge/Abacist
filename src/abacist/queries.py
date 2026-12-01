@@ -22,15 +22,16 @@ conflicted steps or branches) so a caller can refuse to rely on it.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
+from dataclasses import replace
 from typing import Any
 
-from .concurrent import simulate_concurrent
+from .concurrent import _apply_joint_actions, plan_concurrent, simulate_concurrent
 from .core import (
     Action,
     Constraint,
     Goal,
     StatePredicate,
-    _apply_step,
     _path_sort_key,
     _bind_effect,
     _checkpoint,
@@ -38,6 +39,7 @@ from .core import (
     _diff_states,
     check,
     plan,
+    propagate,
     settle_initial,
     simulate,
 )
@@ -246,7 +248,13 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     or a hard constraint reads (whether or not the rule fired), so the basis is never stronger
     than the weakest of them. Values produced by rules are listed under `derived`.
     """
+    return _path_support_by_tick(built, [(aid,) for aid in path], goal, constraints)
+
+
+def _path_support_by_tick(built: Built, ticks: list[Iterable[str]], goal: Goal,
+                          constraints: list[Constraint]) -> dict[str, Any]:
     by_id = {a.id: a for a in built.actions}
+    actions_by_tick = [tuple(by_id[aid] for aid in tick) for tick in ticks]
     written: set[str] = set()
     order: list[str] = []
     absent_ops: dict[str, set[str]] = {}
@@ -264,8 +272,9 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     for c in hard:
         for p in c.conditions:
             all_reads.update(_pred_reads(p))
-    for aid in path:
-        all_reads.update(_action_reads(by_id[aid]))
+    for actions in actions_by_tick:
+        for action in actions:
+            all_reads.update(_action_reads(action))
     for p in goal.conditions:
         all_reads.update(_pred_reads(p))
     rules = _relevant_rules(built, all_reads)
@@ -305,23 +314,21 @@ def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Co
     for d in _diff_states(built.state, start["finalState"]):
         written.add(norm_ref(d["ref"]))
     state = start["finalState"].clone()
-    for aid in path:
-        a = by_id[aid]
-        for p in a.preconditions:
-            for r in _pred_reads(p):
-                note(r, p.op)
-        for r in _action_reads(a):
-            note(r)
-        for e in a.effects:
-            written.add(norm_ref(e.ref))
-        step = _apply_step(state, a, built.rules, constraints)
-        mid = state.clone()
-        for e in a.effects:
-            e.apply(mid)
-        note_rule_reads(step["propagation"], mid)   # rules see the state after this step's action
-        for d in _diff_states(state, step["state"]):
-            written.add(norm_ref(d["ref"]))
-        state = step["state"]
+    for actions in actions_by_tick:
+        _checkpoint()
+        for action in actions:
+            for p in action.preconditions:
+                for r in _pred_reads(p):
+                    note(r, p.op)
+            for r in _action_reads(action):
+                note(r)
+        written.update(norm_ref(e.ref) for action in actions for e in action.effects)
+        mid = _apply_joint_actions(state, actions)
+        prop = propagate(mid, built.rules)
+        note_rule_reads(prop, mid)   # rules see the state after all of this tick's actions
+        final = prop["finalState"]
+        written.update(norm_ref(d["ref"]) for d in _diff_states(state, final))
+        state = final
     for p in goal.conditions:
         for r in _pred_reads(p):
             note(r, p.op)
@@ -431,6 +438,21 @@ def resolve_goal(built: Built, goal: str | dict[str, Any] | Goal) -> Goal:
     return Goal(goal.get("id", "ad-hoc"), goal.get("label", "ad-hoc goal"), preds)
 
 
+def _question_findings(built: Built, goal: Goal, actions: list[Action]) -> dict[str, Any]:
+    missing = missing_facts(replace(built, actions=actions), goal)
+    relevant = {r for p in goal.conditions for r in _pred_reads(p)}
+    relevant |= {r for a in actions for r in _action_reads(a)}
+    relevant |= {r for c in built.constraints if c.severity == "hard" for p in c.conditions for r in _pred_reads(p)}
+    relevant |= {r for b in _relevant_rules(built, relevant) for r, _ in b["reads"]}
+    contested = [c for c in built.contested if c["ref"] in relevant]
+    out = {}
+    if missing:
+        out["missingFacts"] = missing
+    if contested:
+        out["contested"] = contested
+    return out
+
+
 def reachable(
     built: Built,
     goal: str | dict[str, Any] | Goal,
@@ -498,17 +520,7 @@ def reachable(
             if "derived" in cf:
                 out["derived"] = cf["derived"]
             out["gaps"]["startViolates"] = [c.id for c in broken]
-    mf = missing_facts(Built(built.state, acts, built.rules, built.constraints, built.goals,
-                             built.support, built.contested), g)
-    if mf:
-        out["missingFacts"] = mf
-    relevant = {r for p in g.conditions for r in _pred_reads(p)}
-    relevant |= {r for a in acts for r in _action_reads(a)}
-    relevant |= {r for c in built.constraints if c.severity == "hard" for p in c.conditions for r in _pred_reads(p)}
-    relevant |= {r for b in _relevant_rules(built, relevant) for r, _ in b["reads"]}
-    contested = [c for c in built.contested if c["ref"] in relevant]
-    if contested:
-        out["contested"] = contested
+    out.update(_question_findings(built, g, acts))
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
     if not plans and res.get("writeConflictSteps"):
@@ -519,6 +531,100 @@ def reachable(
         out.setdefault("notes", []).append(_START_NOTES[key])
     if built.warnings:
         out.setdefault("notes", []).extend(built.warnings)
+    return out
+
+
+def _describe_concurrent_plan(built: Built, goal: Goal, witness: dict[str, Any],
+                              actions: dict[str, Action]) -> tuple[dict[str, Any], dict[str, Any]]:
+    path = witness["jointPath"]
+    steps = [{"tick": tick, "actions": [{"actor": actor, "action": aid, "label": actions[aid].label}
+                                         for actor, aid in sorted(joint.items())]}
+             for tick, joint in enumerate(path, 1)]
+    route = {"steps": steps, "cost": witness["totalCost"], "pendingHardFacts": witness["pendingHardPredicates"]}
+    sup = _path_support_by_tick(built, [joint.values() for joint in path], goal, built.constraints)
+    conflicts = witness["writeConflicts"]
+    evidence = {"basis": sup["basis"], "dependsOn": sup["facts"], "dependsOnRuleOrder": bool(conflicts)}
+    if "derived" in sup:
+        evidence["derived"] = sup["derived"]
+    later = [{**c, "ref": norm_ref(c["ref"])} for c in conflicts if c["step"] > 0]
+    if later:
+        evidence["planWriteConflicts"] = later
+    return route, evidence
+
+
+def reachable_concurrent(
+    built: Built,
+    goal: str | dict[str, Any] | Goal,
+    *,
+    max_ticks: int = 6,
+    max_states: int = 20_000,
+    max_joint_steps: int = 4096,
+    without_actors: tuple[str, ...] | list[str] = (),
+) -> dict[str, Any]:
+    """Ask for the earliest goal witness and the earliest proven joint plan."""
+    g = resolve_goal(built, goal)
+    excluded = set(without_actors)
+    acts = [a for a in built.actions if a.actor not in excluded]
+    res = plan_concurrent(built.state, g, acts, built.rules, built.constraints, max_ticks=max_ticks,
+                          max_states=max_states, max_joint_steps=max_joint_steps)
+    status = res["reachabilityStatus"]
+    out: dict[str, Any] = {
+        "goal": {"id": g.id, "label": g.label, "when": [p.describe() for p in g.conditions]},
+        "answer": "undetermined" if status == "undetermined_rule_order" else ANSWER.get(status, "yes"),
+        "reachabilityStatus": status,
+        "minTicks": res["minTicks"],
+        "minProvenTicks": res["minProvenTicks"],
+        "provenReachable": res["provenReachable"],
+        "dependsOnRuleOrder": res["dependsOnRuleOrder"],
+        "search": {"maxTicks": max_ticks, "maxStates": max_states, "maxJointSteps": max_joint_steps,
+                   "statesExpanded": res["statesExpanded"], "truncated": res["truncated"],
+                   "stateBudgetTruncated": res["stateBudgetTruncated"],
+                   "jointStepEnumerationTruncated": res["jointStepEnumerationTruncated"],
+                   "withoutActors": sorted(excluded)},
+    }
+    notes = []
+    if res["writeConflictSteps"]:
+        out["search"]["writeConflictSteps"] = res["writeConflictSteps"]
+    if res["plans"]:
+        fastest = next((p for p in res["plans"] if len(p["jointPath"]) == res["minTicks"] and not p["writeConflicts"]),
+                       res["plans"][0])
+        best = res["provenPlans"][0] if res["provenReachable"] else fastest
+        by_id = {a.id: a for a in acts}
+        out["plan"], evidence = _describe_concurrent_plan(built, g, best, by_id)
+        out.update(evidence)
+        out["answer"] = "yes_if_facts" if out["plan"]["pendingHardFacts"] else "yes"
+        if "planWriteConflicts" in out:
+            notes.append(_PLAN_CONFLICT_NOTE)
+        if res["provenReachable"] and res["minTicks"] < res["minProvenTicks"]:
+            route, evidence = _describe_concurrent_plan(built, g, fastest, by_id)
+            out["fasterUnprovenPlan"] = {**route, **evidence}
+    else:
+        out["gaps"] = {"codes": res["failureReasonCodes"]}
+        if "hard_constraint_conflict" in res["failureReasonCodes"]:
+            start = check(_now(built), built.constraints)
+            violated = {v["constraintId"] for v in start["violated"]}
+            broken = [c for c in built.constraints if c.severity == "hard" and c.scope == "path" and c.id in violated]
+            if broken:
+                if not out["dependsOnRuleOrder"]:
+                    out["answer"] = "no"
+                cf = _constraint_facts(built, broken)
+                out.update(basis=cf["basis"], dependsOn=cf["facts"])
+                if "derived" in cf:
+                    out["derived"] = cf["derived"]
+                out["gaps"]["startViolates"] = [c.id for c in broken]
+        if out["answer"] == "not_within_depth":
+            notes.append(f"no plan within max_ticks={max_ticks}; later ticks were not searched")
+        if res["writeConflictSteps"]:
+            notes.append(_SEARCH_CONFLICT_NOTE)
+    if res["truncated"]:
+        notes.append("the search budget was exhausted, so tick counts describe only the routes found")
+    out.update(_question_findings(built, g, acts))
+    start = _start_findings(res["initialOverwrites"], res["initialWriteConflicts"])
+    out.update(start)
+    notes.extend(_START_NOTES[key] for key in start)
+    notes.extend(built.warnings)
+    if notes:
+        out["notes"] = notes
     return out
 
 
