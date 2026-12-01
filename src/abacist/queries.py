@@ -13,6 +13,12 @@ and its answer is one of
     "not_within_depth"    the search within max_depth was exhausted without a plan
     "no"                  the starting state already breaks a hard path invariant
     "undetermined"        the search budget ran out first; nothing is known either way
+
+Every answer also says `dependsOnRuleOrder`: true when what it reports was computed through a
+step whose rules wrote a field in an order-dependent way (a write conflict: the value depended
+only on rule ids). The answer is then the one for the rule order used; under another rule order
+it may differ. The conflicts are listed (`startWriteConflicts`, `planWriteConflicts`, counts of
+conflicted steps or branches) so a caller can refuse to rely on it.
 """
 from __future__ import annotations
 
@@ -25,6 +31,7 @@ from .core import (
     Goal,
     StatePredicate,
     _apply_step,
+    _path_sort_key,
     _bind_effect,
     _checkpoint,
     _bind_predicate,
@@ -37,7 +44,7 @@ from .core import (
 from .world import Built, build, norm_ref
 
 ANSWER = {"proven": "yes", "pending_facts": "yes_if_facts", "unreachable": "not_within_depth",
-          "undetermined_truncated": "undetermined"}
+          "undetermined_truncated": "undetermined", "undetermined_rule_order": "not_within_depth"}
 _WEAKNESS = {"hypothetical": 0, "assumed": 1, "absent": 1, "reported": 2, "closed": 3, "observed": 3}
 
 
@@ -343,22 +350,11 @@ def _start_findings(overwrites: list[dict[str, Any]] | None, conflicts: list[dic
     return out
 
 
-# Plans checked, cheapest first, for one whose steps do not depend on rule order.
-_PLAN_CONFLICT_CHECKS = 32
-_PLAN_CONFLICT_NOTE = ("every plan checked passes a step after which a field's value depends on the order in which "
-                       "rules run (see planWriteConflicts), i.e. only on rule ids; fix the rules")
-
-
-def _plan_conflicts(built: Built, acts: list[Action], path: list[str | None]) -> list[dict[str, Any]]:
-    """Write conflicts met by the rules after each step of `path` (step 0 is reported apart)."""
-    by_id = {a.id: a for a in acts}
-    st = settle_initial(built.state, built.rules)["finalState"]
-    out = []
-    for k, aid in enumerate(path, start=1):
-        res = _apply_step(st, by_id[aid] if aid is not None else None, built.rules, built.constraints)
-        out += [{"step": k, **c, "ref": norm_ref(c["ref"])} for c in res["propagation"].get("writeConflicts", [])]
-        st = res["state"]
-    return out
+_PLAN_CONFLICT_NOTE = ("the plan shown passes a step after which a field's value depends on the order in "
+                       "which rules run (see planWriteConflicts), and no plan found avoids that; under another "
+                       "rule order the answer may differ; fix the rules")
+_SEARCH_CONFLICT_NOTE = ("no plan was found, but the search passed steps after which a field's value depended on the "
+                         "order in which rules run; under another rule order a plan might exist; fix the rules")
 
 
 _START_NOTES = {
@@ -451,22 +447,27 @@ def reachable(
     res = plan(built.state, g, acts, built.rules, built.constraints, max_depth=max_depth,
                max_states=max_states, require_proven_hard_constraints=require_proven)
     status = res.get("reachabilityStatus", "proven" if res["reachable"] else "unreachable")
-    plans = sorted(res["plans"], key=lambda p: (p["totalCost"], len(p["actionPath"]), p["actionPath"]))
+    # The plan shown decides the answer. Preferred: no rule-order conflict on its path (it works
+    # whatever order the rules run in), then every hard fact recorded, then the cheapest.
+    plans = sorted(res["plans"], key=lambda p: (bool(p.get("writeConflicts")), bool(p.get("pendingHardPredicates")),
+                                                p["totalCost"], len(p["actionPath"]),
+                                                _path_sort_key(p["actionPath"])))
     out: dict[str, Any] = {
         "goal": {"id": g.id, "label": g.label, "when": [p.describe() for p in g.conditions]},
         "answer": ANSWER.get(status, status),
+        "dependsOnRuleOrder": status == "undetermined_rule_order" or bool(res.get("initialWriteConflicts")),
         "search": {"maxDepth": max_depth, "statesExpanded": res.get("statesExpanded", 0),
                    "truncated": bool(res.get("truncated")), "withoutActors": sorted(set(without_actors))},
     }
+    if res.get("writeConflictSteps"):
+        out["search"]["writeConflictSteps"] = res["writeConflictSteps"]
     if plans:
-        # Prefer a plan none of whose steps leaves a field depending on rule order: it works
-        # whatever order the rules run in. Otherwise the cheapest plan, with its conflicts shown.
-        checked = [(p, _plan_conflicts(built, acts, p["actionPath"])) for p in plans[:_PLAN_CONFLICT_CHECKS]]
-        best, best_conflicts = next(((p, c) for p, c in checked if not c), checked[0])
-        if best is not plans[0]:
-            plans = [best] + [p for p in plans if p is not best]
-        if best_conflicts:
-            out["planWriteConflicts"] = best_conflicts
+        best = plans[0]
+        out["answer"] = "yes_if_facts" if best.get("pendingHardPredicates") else "yes"
+        out["dependsOnRuleOrder"] = bool(best.get("writeConflicts"))
+        later = [{**c, "ref": norm_ref(c["ref"])} for c in best.get("writeConflicts", []) if c["step"] > 0]
+        if later:
+            out["planWriteConflicts"] = later
             out.setdefault("notes", []).append(_PLAN_CONFLICT_NOTE)
         by_id = {a.id: a for a in acts}
         out["plan"] = {
@@ -510,11 +511,8 @@ def reachable(
         out["contested"] = contested
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
-        if res.get("writeConflictSteps"):
-            out["search"]["writeConflictSteps"] = res["writeConflictSteps"]
-            out["notes"].append(f"the search passed {res['writeConflictSteps']} step(s) after which a field's value "
-                                "depended on the order in which rules run; under another rule order a plan "
-                                "might exist; fix the rules")
+        if status == "undetermined_rule_order" and res.get("writeConflictSteps"):
+            out["notes"].append(_SEARCH_CONFLICT_NOTE)
     start = _start_findings(res.get("initialOverwrites"), res.get("initialWriteConflicts"))
     out.update(start)
     for key in start:
@@ -531,9 +529,12 @@ def without_actor(built: Built, goal: str | dict[str, Any] | Goal, actor: str, *
     return {
         "goal": with_all["goal"],
         "actor": actor,
-        "withActor": {k: with_all.get(k) for k in ("answer", "basis", "plan")},
-        "withoutActor": {k: without.get(k) for k in ("answer", "basis", "plan", "gaps")},
+        "withActor": {k: with_all.get(k) for k in ("answer", "basis", "plan", "dependsOnRuleOrder",
+                                                   "planWriteConflicts")},
+        "withoutActor": {k: without.get(k) for k in ("answer", "basis", "plan", "gaps", "dependsOnRuleOrder",
+                                                     "planWriteConflicts")},
         "independentOfActor": without["answer"] == "yes",
+        "dependsOnRuleOrder": bool(with_all["dependsOnRuleOrder"] or without["dependsOnRuleOrder"]),
         **_start_findings(with_all.get("startOverwrites"), with_all.get("startWriteConflicts")),
     }
 
@@ -596,7 +597,8 @@ def check_now(built: Built) -> dict[str, Any]:
             if "derived" in cf:
                 row["derived"] = cf["derived"]
             rows.append(row)
-    out = {"constraints": rows, "contested": built.contested, "warnings": built.warnings}
+    out = {"constraints": rows, "contested": built.contested, "warnings": built.warnings,
+           "dependsOnRuleOrder": bool(settled["writeConflicts"])}
     out.update(_start_findings(settled["overwrittenRecordedValues"], settled["writeConflicts"]))
     return out
 
@@ -610,9 +612,11 @@ def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
         b, a = reachable(before_w, g, **kw), reachable(after_w, g, **kw)
         rows.append({
             "goal": b["goal"],
-            "before": {k: b.get(k) for k in ("answer", "basis")} | {"cost": (b.get("plan") or {}).get("cost")},
-            "after": {k: a.get(k) for k in ("answer", "basis")} | {"cost": (a.get("plan") or {}).get("cost"),
-                                                                 "plan": a.get("plan")},
+            "before": {k: b.get(k) for k in ("answer", "basis", "dependsOnRuleOrder")}
+            | {"cost": (b.get("plan") or {}).get("cost")},
+            "after": {k: a.get(k) for k in ("answer", "basis", "dependsOnRuleOrder")}
+            | {"cost": (a.get("plan") or {}).get("cost"), "plan": a.get("plan")},
+            "dependsOnRuleOrder": bool(b["dependsOnRuleOrder"] or a["dependsOnRuleOrder"]),
             "changed": (b["answer"], (b.get("plan") or {}).get("cost")) != (a["answer"], (a.get("plan") or {}).get("cost")),
         })
     cb, ca = check_now(before_w), check_now(after_w)
@@ -621,7 +625,9 @@ def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
         ra = next(r for r in ca["constraints"] if r["constraint"] == rb["constraint"])
         if rb["status"] != ra["status"]:
             flips.append({"constraint": rb["constraint"], "before": rb["status"], "after": ra["status"]})
-    out = {"changes": changes, "goals": rows, "constraintChanges": flips}
+    out = {"changes": changes, "goals": rows, "constraintChanges": flips,
+           "dependsOnRuleOrder": any(r["dependsOnRuleOrder"] for r in rows)
+           or bool(cb["dependsOnRuleOrder"] or ca["dependsOnRuleOrder"])}
     # Settling rules may also replace a hypothetical value or conflict over it: shown for both worlds.
     for key in ("startOverwrites", "startWriteConflicts"):
         if cb.get(key) or ca.get(key):
@@ -662,9 +668,18 @@ def simulate_summary(
             if v == "true" and example is None:
                 example = path_of(b)
         per_goal.append({"goal": g.id, "label": g.label, "branches": counts, "examplePath": example})
+    if concurrent:
+        conflicted = sum(1 for b in sim["branches"] if any(st.get("writeConflicts") for st in b["steps"]))
+        order_dependent = bool(conflicted or sim.get("initialWriteConflicts"))
+    else:
+        # merged branches are gone from the list, so use the count of every conflict met
+        conflicted = sum(1 for b in sim["branches"] if any(st.get("writeConflicts") for st in b["steps"]))
+        order_dependent = bool(sim.get("propagationWriteConflictCount") or sim.get("initialWriteConflicts"))
     return {
         "horizon": horizon,
         "concurrent": concurrent,
+        "dependsOnRuleOrder": order_dependent,
+        "branchesWithWriteConflicts": conflicted,
         "withoutActors": sorted(set(without_actors)),
         "branchCount": sim["branchCount"],
         "truncatedBranches": sim.get("truncatedBranches", 0),

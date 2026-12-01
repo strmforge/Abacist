@@ -70,7 +70,8 @@ so with a `closed` entry and the search you did:
   result depends on which settle rule runs first): resolve those before relying on the answer.
   `planWriteConflicts` is the same after a step of the plan; `"orderVerified": false` means the
   rules were too many to check every order, not that they are safe. Two rules writing `true`
-  and `1` to the same field conflict: they are different values.
+  and `1` to the same field conflict: they are different values. Every answer has
+  `dependsOnRuleOrder`: when true, another rule numbering could change it, so do not rely on it.
 
 ## 4. Ask
 

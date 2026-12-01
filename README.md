@@ -89,9 +89,16 @@ field cannot affect each other and are checked apart, partial orders that leave 
 are explored once, and pure additions (or pure maxima) of 4-decimal amounts from sources the
 group does not change are known to give the same result in any order. If a group is too large
 to check within the budget, its fields are still reported, with `"orderVerified": false`.
-Values are compared as JSON values: `true` and `1` differ, `2` and `2.0` do not. `ask_reachable`
-prefers a plan none of whose steps leads to such a conflict and otherwise lists them under
-`planWriteConflicts`; when no plan is found but the search met conflicts, it says so.
+Values are compared as JSON values: `true` and `1` differ, `2` and `2.0` do not. A rule that
+reads a field it wrote itself in an earlier effect reads its own value, which is no conflict.
+
+Every answer carries `dependsOnRuleOrder`. When it is true, the answer is the one for the rule
+order used, and under another order it may differ: `ask_reachable` shows such a plan only if
+no plan avoids the conflicts (listed under `planWriteConflicts`), and the answer always matches
+the plan shown; with no plan, the search met conflicts, so a plan might exist under another
+order. `ask_without`, `ask_what_if`, `simulate` and `check_constraints` set it the same way
+(for `simulate`, `branchesWithWriteConflicts` counts the branches). A caller that needs an
+answer independent of rule ids refuses one with `dependsOnRuleOrder: true` and fixes the rules.
 
 Facts that rules read and that can affect the plan, the goal or a hard constraint count
 toward the basis whether or not the rule fired, and a recorded fact counts even when some

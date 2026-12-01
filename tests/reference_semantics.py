@@ -14,8 +14,9 @@ same JSON value: `true` and `1` differ, `2` and `2.0` do not.
 Hops. A hop fires every (relation, rule) binding not yet fired whose conditions hold at the
 start of the hop, applied in (relation id, rule id) order. A field written in the hop is in
 conflict when some other order of the hop's firings leaves it with a different value; all
-orders are tried. In an order, a firing that raises when applied, or that reads a field left
-undefined earlier in that order, is skipped and leaves its fields undefined; a later firing that
+orders are tried. A firing reads a field from outside only if it has not written that field in
+an earlier effect of its own. In an order, a firing that raises when applied, or that reads from
+outside a field left undefined earlier in that order, is skipped and leaves its fields undefined; a later firing that
 sets such a field without reading it defines it again. An undefined field differs from every
 value. (In the order actually used nothing may fail: the engine raises there, and so does this.)
 Rules stop when a hop changes nothing, after at most `MAX_HOPS` hops.
@@ -32,14 +33,21 @@ prefix, no hard constraint of scope "final" is false there, and no hard constrai
 Concurrent reachability within `ticks`: in each tick every actor takes at most one legal action,
 at least one acts, and no two chosen actions interfere: one writes a field the other reads (a
 precondition's field, a *_ref predicate's or effect's source), or both write a field with write
-sequences that differ and are not all `add`. Chosen actions apply in (actor, id) order, then all
-rules.
+sequences that are not the same JSON values, unless both only add 4-decimal amounts to a field
+whose current value is a 4-decimal number (then any order gives the same sum). Chosen actions
+apply in (actor, id) order, then all rules.
 
 Verdict of one run (a hypothesis world and an action path), three-valued: "excluded" when a hard
 path constraint is false in a state strictly before the first state whose values depend on rule
 order (a conflict at step 0 or in the rules after any step), or, with no such state at all, when
 a final hard constraint is false at the end; "pending" when there is such a state, or some hard
-constraint cannot be evaluated; "proven" otherwise.
+constraint cannot be evaluated; "proven" otherwise. A plan's verdict is the verdict of its run.
+
+Probes. Each run of a surviving world is "matched" (no rule-order conflict, every observation
+true at its end), "undecided" (a conflict on it, or an observation that cannot be evaluated) or
+"excluded" (no conflict, some observation false). A world with no matched or undecided run is
+eliminated. A world with an undecided run is kept by every probe outcome; any other surviving
+world is kept by each outcome some matched run of it reads at its end.
 """
 from __future__ import annotations
 
@@ -106,15 +114,16 @@ def same_field(x: tuple[bool, Any], y: tuple[bool, Any]) -> bool:
 
 
 def firing_fields(effects: list[Any]) -> tuple[set[Field], set[Field]]:
+    """Fields written, and fields read from outside the firing."""
     writes: set[Field] = set()
     reads: set[Field] = set()
     for e in effects:
         target = location(e.ref, write=True)
-        writes.add(target)
-        if e.op in ("add", "add_ref", "max_ref"):
+        if e.op in ("add", "add_ref", "max_ref") and target not in writes:
             reads.add(target)
-        if e.op in ("set_ref", "add_ref", "max_ref"):
+        if e.op in ("set_ref", "add_ref", "max_ref") and location(str(e.value)) not in writes:
             reads.add(location(str(e.value)))
+        writes.add(target)
     return writes, reads
 
 
@@ -272,27 +281,75 @@ def all_paths(state: WorldState, actions: list[Any], rules: list[Any], horizon: 
     return {p for p, _, _ in frontier}
 
 
-def replay(state: WorldState, path: list[str | None], actions: list[Any], rules: list[Any]
-           ) -> tuple[list[WorldState], list[int]] | None:
-    """The states along `path` (step 0 first) and the depths of the states that depended on rule
-    order (0 for step 0); None if the path is not legal."""
-    by_id = {a.id: a for a in actions}
+def _replay_effects(state: WorldState, steps: list[list[Any]], rules: list[Any]) -> tuple[list[WorldState], list[int]]:
     st, conf = settle(state, rules)
-    states, conflict_depths, used = [st], ([0] if conf else []), set()
-    for k, aid in enumerate(path, start=1):
-        if aid is None:
-            effects = []
-        else:
-            a = by_id[aid]
-            if (not a.repeatable and a.id in used) or not all(p.holds(st) for p in a.preconditions):
-                return None
-            used.add(a.id)
-            effects = a.effects
+    states, conflict_depths = [st], ([0] if conf else [])
+    for k, effects in enumerate(steps, start=1):
         st, conflicted = step(st, effects, rules)
         if conflicted:
             conflict_depths.append(k)
         states.append(st)
     return states, conflict_depths
+
+
+def replay(state: WorldState, path: list[str | None], actions: list[Any], rules: list[Any]
+           ) -> tuple[list[WorldState], list[int]] | None:
+    """The states along `path` (step 0 first) and the depths of the states that depended on rule
+    order (0 for step 0); None if the path is not legal."""
+    by_id = {a.id: a for a in actions}
+    st, _ = settle(state, rules)
+    used: set[str] = set()
+    steps = []
+    for aid in path:                         # legality is checked on the way
+        if aid is None:
+            steps.append([])
+        else:
+            a = by_id[aid]
+            if (not a.repeatable and a.id in used) or not all(p.holds(st) for p in a.preconditions):
+                return None
+            used.add(a.id)
+            steps.append(a.effects)
+        st, _ = step(st, steps[-1], rules)
+    return _replay_effects(state, steps, rules)
+
+
+def replay_joint(state: WorldState, joint_path: list[dict[str, str]], actions: list[Any], rules: list[Any]
+                 ) -> tuple[list[WorldState], list[int]] | None:
+    """Like `replay` for ticks in which several actors act ({actor: action id})."""
+    by_id = {a.id: a for a in actions}
+    st, _ = settle(state, rules)
+    used: set[str] = set()
+    steps = []
+    for tick in joint_path:
+        chosen = sorted((by_id[aid] for aid in tick.values()), key=lambda a: (a.actor, a.id))
+        for a in chosen:
+            if (not a.repeatable and a.id in used) or not all(p.holds(st) for p in a.preconditions):
+                return None
+        if any(interfere(x, y, st) for x, y in itertools.combinations(chosen, 2)):
+            return None
+        used |= {a.id for a in chosen}
+        steps.append([e for a in chosen for e in a.effects])
+        st, _ = step(st, steps[-1], rules)
+    return _replay_effects(state, steps, rules)
+
+
+def verdict_of(run: tuple[list[WorldState], list[int]] | None, constraints: list[Constraint]) -> str:
+    if run is None:
+        return "illegal"
+    states, conflict_depths = run
+    first_conflict = conflict_depths[0] if conflict_depths else None
+    unknown = False
+    for depth, st in enumerate(states):
+        v = verdict(st, constraints, "path")
+        if v == "false":
+            return "excluded" if first_conflict is None or depth < first_conflict else "pending"
+        unknown = unknown or v == "unknown"
+    if first_conflict is not None:
+        return "pending"
+    final = verdict(states[-1], constraints, "final")
+    if final == "false":
+        return "excluded"
+    return "pending" if unknown or final == "unknown" else "proven"
 
 
 def path_is_acceptable(state: WorldState, path: list[str | None], actions: list[Any], rules: list[Any],
@@ -312,23 +369,75 @@ def run_verdict(state: WorldState, path: list[str | None], actions: list[Any], r
                 constraints: list[Constraint]) -> str:
     """"proven", "pending" or "excluded" (see the module docstring); "illegal" for a path that
     cannot be taken."""
-    run = replay(state, path, actions, rules)
-    if run is None:
-        return "illegal"
-    states, conflict_depths = run
-    first_conflict = conflict_depths[0] if conflict_depths else None
-    unknown = False
-    for depth, st in enumerate(states):
-        v = verdict(st, constraints, "path")
-        if v == "false":
-            return "excluded" if first_conflict is None or depth < first_conflict else "pending"
-        unknown = unknown or v == "unknown"
-    if first_conflict is not None:
-        return "pending"
-    final = verdict(states[-1], constraints, "final")
-    if final == "false":
-        return "excluded"
-    return "pending" if unknown or final == "unknown" else "proven"
+    return verdict_of(replay(state, path, actions, rules), constraints)
+
+
+def run_verdict_joint(state: WorldState, joint_path: list[dict[str, str]], actions: list[Any], rules: list[Any],
+                      constraints: list[Constraint]) -> str:
+    return verdict_of(replay_joint(state, joint_path, actions, rules), constraints)
+
+
+def any_conflict_within(state: WorldState, actions: list[Any], rules: list[Any], constraints: list[Constraint],
+                        depth: int, idle: str = "never") -> bool:
+    """Does some legal step within `depth` (step 0 included) meet a rule-order conflict? Every
+    path is followed, past goals, except beyond a state that breaks a path constraint."""
+    start, start_conflicts = settle(state, rules)
+    if start_conflicts:
+        return True
+    if verdict(start, constraints, "path") == "false":
+        return False
+    frontier = [(start, frozenset())]
+    for _ in range(depth):
+        nxt = []
+        for st, used in frontier:
+            legal = _legal(st, actions, used)
+            moves: list[Any] = list(legal)
+            if idle == "always" or (idle == "when_stuck" and not legal):
+                moves.append(None)
+            for a in moves:
+                st2, conflicted = step(st, a.effects if a is not None else [], rules)
+                if conflicted:
+                    return True
+                if verdict(st2, constraints, "path") != "false":
+                    nxt.append((st2, used | ({a.id} if a is not None else set())))
+        frontier = nxt
+    return False
+
+
+def all_runs(state: WorldState, actions: list[Any], rules: list[Any], horizon: int, idle: str = "when_stuck"
+             ) -> dict[tuple[str | None, ...], tuple[list[WorldState], list[int]]]:
+    """Every legal path of exactly `horizon` steps with its run."""
+    return {p: replay(state, list(p), actions, rules) for p in all_paths(state, actions, rules, horizon, idle)}
+
+
+def probe_outcomes(worlds: dict[str, WorldState], actions: list[Any], rules: list[Any], horizon: int,
+                   observed: list[Any], probe_ref: str, idle: str = "when_stuck", runs: dict[str, Any] | None = None
+                   ) -> tuple[set[str], set[str], dict[str, set[str]]]:
+    """(eliminated worlds, undecided worlds, {probe outcome: worlds it keeps}) as the module
+    docstring defines them; an outcome is spelled as `repr(value)`, or "<MISSING>". `runs` may
+    give `all_runs` of each world, computed once."""
+    eliminated, undecided, readings = set(), set(), {}
+    for hid, w in worlds.items():
+        reads, pending = set(), False
+        world_runs = runs[hid] if runs is not None else all_runs(w, actions, rules, horizon, idle)
+        for _, (states, conflict_depths) in world_runs.items():
+            obs = [p.evaluate(states[-1]) for p in observed]
+            if conflict_depths or "unknown" in obs:
+                pending = True
+            elif "false" not in obs:
+                ok, val = read(states[-1], location(probe_ref))
+                reads.add(repr(val) if ok else "<MISSING>")
+        if pending:
+            undecided.add(hid)
+        elif not reads:
+            eliminated.add(hid)
+        else:
+            readings[hid] = reads
+    rows: dict[str, set[str]] = {}
+    for hid, reads in readings.items():
+        for r in reads:
+            rows.setdefault(r, set()).add(hid)
+    return eliminated, undecided, {r: hids | undecided for r, hids in rows.items()}
 
 
 # ------------------------------------------------------------------ several actors per tick
@@ -351,10 +460,23 @@ def _writes_of(action: Any) -> dict[Field, list[tuple[str, Any]]]:
     return out
 
 
-def interfere(a: Any, b: Any) -> bool:
+def _four_decimals(x: Any) -> bool:
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return False
+    return abs(f) < 1e8 and round(f, 4) == f
+
+
+def interfere(a: Any, b: Any, state: WorldState) -> bool:
     wa, wb = _writes_of(a), _writes_of(b)
     for loc in set(wa) & set(wb):
-        if not all(op == "add" for op, _ in wa[loc] + wb[loc]) and wa[loc] != wb[loc]:
+        seq_a, seq_b = wa[loc], wb[loc]
+        if all(op == "add" for op, _ in seq_a + seq_b):
+            ok, cur = read(state, loc)
+            if not (all(_four_decimals(v) for _, v in seq_a + seq_b) and (not ok or cur is None or _four_decimals(cur))):
+                return True
+        elif not (len(seq_a) == len(seq_b) and all(x[0] == y[0] and same(x[1], y[1]) for x, y in zip(seq_a, seq_b))):
             return True
     return bool(set(wa) & _reads_of(b) or set(wb) & _reads_of(a))
 
@@ -377,7 +499,7 @@ def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules
                 by_actor.setdefault(a.actor, []).append(a)
             for combo in itertools.product(*([None] + by_actor[k] for k in sorted(by_actor))):
                 chosen = [a for a in combo if a is not None]
-                if not chosen or any(interfere(x, y) for x, y in itertools.combinations(chosen, 2)):
+                if not chosen or any(interfere(x, y, st) for x, y in itertools.combinations(chosen, 2)):
                     continue
                 effects = [e for a in sorted(chosen, key=lambda a: (a.actor, a.id)) for e in a.effects]
                 st2, _ = step(st, effects, rules)
@@ -389,4 +511,5 @@ def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules
 
 
 __all__ = ["location", "read", "same", "propagate", "settle", "step", "verdict", "reachable", "all_paths",
-           "replay", "path_is_acceptable", "run_verdict", "interfere", "reachable_concurrent"]
+           "replay", "replay_joint", "verdict_of", "path_is_acceptable", "run_verdict", "run_verdict_joint",
+           "any_conflict_within", "all_runs", "probe_outcomes", "interfere", "reachable_concurrent"]

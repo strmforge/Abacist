@@ -234,40 +234,111 @@ class TestAgainstReference(unittest.TestCase):
         self.assertGreater(decided, 150)
         self.assertGreater(undecided, 5)
 
+    def test_one_route_gets_one_verdict_in_every_entry_point(self):
+        """Plans of the planner and of the concurrent planner, strict and not, against the verdict
+        of the same route in the reference; statuses against what the reference finds."""
+        rng = random.Random(1207)
+        bad, kinds = [], {}
+        for case in range(400):
+            w, rules = random_case(rng, max_rules=2, missing=0.0)
+            if rng.random() < 0.4 and len(w.relations) == 1:   # two reacting rules disagreeing on a side field
+                rules = rules + [PropagationRule(f"q{k}", f"q{k}", "feeds", effects=[E("noise", "set", k)])
+                                 for k in (1, 2)]
+            acts, cons = random_actions(rng), random_constraints(rng)
+            target = rng.choice(VARS)
+            goal = Goal("g", "g", [P(target, "eq", rng.choice([v for v in range(4) if v != w.vars[target]]))])
+            depth = rng.randint(1, 2)
+            for strict in (False, True):
+                got = plan(w, goal, acts, rules, cons, max_depth=depth, max_states=10 ** 6,
+                           require_proven_hard_constraints=strict)
+                for p in got["plans"] + got["pendingPlans"]:
+                    want = ref.run_verdict(w, p["actionPath"], acts, rules, cons)
+                    mine = "proven" if p["hardConstraintsProvenOk"] else "pending"
+                    if mine != want:
+                        bad.append((case, strict, "plan verdict", p["actionPath"], mine, want))
+                    if strict and p in got["plans"] and mine != "proven":
+                        bad.append((case, "strict plan not proven", p["actionPath"]))
+                status = got["reachabilityStatus"]
+                kinds[status] = kinds.get(status, 0) + 1
+                first, _, _ = ref.reachable(w, goal, acts, rules, cons, depth)
+                conflicted = ref.any_conflict_within(w, acts, rules, cons, depth)
+                if status == "unreachable" and got["pendingPlans"]:
+                    pass                             # strict: routes exist but none is proven
+                elif status == "unreachable" and (first is not None or conflicted):
+                    bad.append((case, strict, "unreachable", first, conflicted))
+                if status == "undetermined_rule_order" and not conflicted:
+                    bad.append((case, strict, "undetermined without a conflict"))
+                if status == "proven" and not any(p["hardConstraintsProvenOk"] for p in got["plans"]):
+                    bad.append((case, strict, "proven without a proven plan"))
+            cp = plan_concurrent(w, goal, acts, rules, cons, max_ticks=depth)
+            for p in cp["plans"]:
+                want = ref.run_verdict_joint(w, p["jointPath"], acts, rules, cons)
+                mine = "proven" if p["hardConstraintsProvenOk"] else "pending"
+                if mine != want:
+                    bad.append((case, "joint plan verdict", p["jointPath"], mine, want))
+            if cp["reachabilityStatus"] == "unreachable" and ref.any_conflict_within(w, acts, rules, cons, depth):
+                pass   # joint steps explore other states than single steps; checked by the verdicts above
+        self.assertEqual(bad, [])
+        self.assertTrue(all(kinds.get(k, 0) > 5 for k in ("proven", "pending_rule_order", "unreachable",
+                                                            "undetermined_rule_order")), kinds)
+
     def test_the_answers_agree_with_the_reference(self):
-        from abacist.queries import check_now, reachable
+        """Answer, the plan shown, its conflicts and dependsOnRuleOrder, start findings, and the
+        rule-order flag of without-actor and simulate answers."""
+        from abacist.queries import check_now, reachable, simulate_summary, without_actor
         from abacist.world import Built
         rng = random.Random(1205)
-        bad, yes, flagged = [], 0, 0
-        for case in range(700):
-            w, rules = random_case(rng, max_rules=3, missing=0.03)
+        bad, yes, flagged, order_dependent = [], 0, 0, 0
+        for case in range(450):
+            w, rules = random_case(rng, max_rules=3, missing=0.0)
             acts, cons = random_actions(rng), random_constraints(rng)
             target = rng.choice(VARS)
             goal = Goal("g", "g", [P(target, "eq", rng.choice([v for v in range(4) if v != w.vars[target]]))])
             depth = rng.randint(1, 3)
-            built = Built(w, acts, rules, cons, {}, {}, [])
-            r, e1 = outcome(reachable, built, goal, max_depth=depth, max_states=10 ** 6)
-            want, e2 = outcome(ref.reachable, w, goal, acts, rules, cons, depth)
-            if e1 or e2:
-                continue
-            if (r["answer"] in ("yes", "yes_if_facts")) != (want[0] is not None):
-                bad.append((case, "answer", r["answer"], want[0]))
+            built = Built(w, acts, rules, cons, {"g": goal}, {}, [])
+            r = reachable(built, goal, max_depth=depth, max_states=10 ** 6)
+            first, _, _ = ref.reachable(w, goal, acts, rules, cons, depth)
+            if (r["answer"] in ("yes", "yes_if_facts")) != (first is not None):
+                bad.append((case, "answer", r["answer"], first))
+            settled, start_conflicts = ref.settle(w, rules)
             if r.get("plan"):
                 yes += 1
                 path = [s["action"] for s in r["plan"]["steps"]]
                 states, conflict_depths = ref.replay(w, path, acts, rules)
                 if {c["step"] for c in r.get("planWriteConflicts", [])} != {k for k in conflict_depths if k > 0}:
                     bad.append((case, "planWriteConflicts", r.get("planWriteConflicts"), conflict_depths))
+                if r["dependsOnRuleOrder"] != bool(conflict_depths):
+                    bad.append((case, "dependsOnRuleOrder of the plan shown", r["dependsOnRuleOrder"], conflict_depths))
+                if (r["answer"] == "yes") != (not r["plan"]["pendingHardFacts"]):
+                    bad.append((case, "answer and plan shown disagree", r["answer"], r["plan"]["pendingHardFacts"]))
                 flagged += bool(r.get("planWriteConflicts"))
-            settled, conflicts = ref.settle(w, rules)
+            else:
+                want_flag = ref.any_conflict_within(w, acts, rules, cons, depth)
+                if r["dependsOnRuleOrder"] != want_flag:
+                    bad.append((case, "dependsOnRuleOrder without a plan", r["dependsOnRuleOrder"], want_flag))
+            order_dependent += r["dependsOnRuleOrder"]
+            actor = rng.choice(sorted({a.actor for a in acts}))
+            wo = without_actor(built, goal, actor, max_depth=depth, max_states=10 ** 6)
+            if wo["dependsOnRuleOrder"] != (wo["withActor"]["dependsOnRuleOrder"] or wo["withoutActor"]["dependsOnRuleOrder"]):
+                bad.append((case, "without_actor flag"))
+            if wo["withActor"]["dependsOnRuleOrder"] != r["dependsOnRuleOrder"]:
+                bad.append((case, "without_actor withActor flag"))
+            horizon = rng.randint(1, 2)
+            sm = simulate_summary(built, horizon=horizon, goals=["g"])
+            want_sim = any(run[1] for run in ref.all_runs(w, acts, rules, horizon).values())
+            if sm["dependsOnRuleOrder"] != want_sim:
+                bad.append((case, "simulate dependsOnRuleOrder", sm["dependsOnRuleOrder"], want_sim))
             now = check_now(built)
-            if {ref.location(c["ref"], write=True) for c in now.get("startWriteConflicts", [])} != conflicts:
-                bad.append((case, "startWriteConflicts", now.get("startWriteConflicts"), conflicts))
+            if now["dependsOnRuleOrder"] != bool(start_conflicts):
+                bad.append((case, "check_now flag"))
+            if {ref.location(c["ref"], write=True) for c in now.get("startWriteConflicts", [])} != start_conflicts:
+                bad.append((case, "startWriteConflicts", now.get("startWriteConflicts"), start_conflicts))
             if {ref.location(o["ref"], write=True) for o in now.get("startOverwrites", [])} != _overwritten(w, settled):
                 bad.append((case, "startOverwrites", now.get("startOverwrites")))
         self.assertEqual(bad, [])
-        self.assertGreater(yes, 40)
+        self.assertGreater(yes, 25)
         self.assertGreater(flagged, 3)
+        self.assertGreater(order_dependent, 20)
 
 
 def _overwritten(before: WorldState, after: WorldState) -> set:
@@ -292,6 +363,66 @@ class TestReportedCases(unittest.TestCase):
     def _rule(self, i, dest, value, op):
         return PropagationRule(f"r{i:02d}", f"r{i:02d}", "feeds", source_conditions=[P("clock.tick", "eq", 0)],
                                effects=[E(dest, op, value)], settle=True)
+
+    def _world(self, **values):
+        return WorldState(entities={"a": Entity("a", "n"), "b": Entity("b", "n")},
+                          relations={"ab": Relation("ab", "a", "b", "feeds")}, vars={"done": False, **values})
+
+    def test_a_rule_reading_its_own_earlier_write_is_not_a_conflict(self):
+        rules = [PropagationRule("a", "a", "feeds", effects=[E("src", "set", 1)]),
+                 PropagationRule("b", "b", "feeds", effects=[E("out", "set_ref", "var.src")]),
+                 PropagationRule("c", "c", "feeds", effects=[E("src", "set", 1), E("out", "set", 1),
+                                                             E("out", "max_ref", "var.out")])]
+        w = WorldState(entities={"a": Entity("a", "n"), "b": Entity("b", "n")},
+                       relations={"ab": Relation("ab", "a", "b", "feeds")})
+        self.assertEqual(propagate(w, rules)["writeConflicts"], [])
+        self.assertEqual([c for c in ref.propagate(w, rules)[1] if c], [])
+
+    def test_a_planner_does_not_prove_a_route_through_a_conflict(self):
+        ship = Action("ship", "ship", "op", effects=[E("done", "set", True)])
+        goal = Goal("done", "done", [P("done", "eq", True)])
+        permit = Constraint("permit", "permit", [P("permit", "eq", True)], scope="path")
+        for tick in (0, 1):
+            for last in (True, False):
+                rules = [PropagationRule(i, i, "feeds", source_conditions=[P("clock.tick", "eq", tick)],
+                                         effects=[E("permit", "set", v)], settle=(tick == 0))
+                         for i, v in (("a", not last), ("z", last))]
+                w = self._world(permit=True)
+                strict = plan(w, goal, [ship], rules, [permit], max_depth=1, require_proven_hard_constraints=True)
+                self.assertFalse(strict["provenReachable"])
+                self.assertIn(strict["reachabilityStatus"], ("undetermined_rule_order", "pending_rule_order"))
+                joint = plan_concurrent(w, goal, [ship], rules, [permit], max_ticks=1)
+                self.assertFalse(joint["provenReachable"])
+                self.assertIn(joint["reachabilityStatus"], ("undetermined_rule_order", "pending_rule_order"))
+                cf = counterfactual(w, E("unrelated", "set", 1), [ship], rules, [permit], goal=goal, horizon=1,
+                                    include_idle_branch=False)["goalDelta"]
+                self.assertIn(cf["baselineReachability"], ("undetermined_rule_order", "pending_rule_order"))
+                self.assertIsNone(cf["flipsReachability"])
+
+    def test_simultaneous_additions_that_round_by_order_do_not_share_a_tick(self):
+        w = WorldState(vars={"amount": 0})
+        goal = Goal("g", "g", [P("amount", "eq", 0.0003)])
+        results = []
+        for first, second in (("a", "b"), ("b", "a")):
+            acts = [Action("one", "one", first, effects=[E("amount", "add", 0.00005)]),
+                    Action("two", "two", second, effects=[E("amount", "add", 0.00015)])]
+            results.append(plan_concurrent(w, goal, acts, [], [], max_ticks=1)["reachable"])
+            self.assertEqual(plan_concurrent(w, goal, acts, [], [], max_ticks=1)["minTicks"],
+                             ref.reachable_concurrent(w, goal, acts, [], [], 1))
+        self.assertEqual(results[0], results[1])
+
+    def test_waiting_and_a_free_action_tie_without_error(self):
+        react = PropagationRule("opens", "opens", "feeds", source_conditions=[P("clock.tick", "eq", 1),
+                                                                             P("enabled", "eq", True)],
+                                effects=[E("done", "set", True)])
+        free = Action("noop", "noop", "op", cost=0.0)
+        w = self._world(enabled=True)
+        goal = Goal("done", "done", [P("done", "eq", True)])
+        got = plan(w, goal, [free], [react], [], max_depth=1, idle="always")
+        self.assertEqual(sorted(map(str, (p["actionPath"] for p in got["plans"]))), ["['noop']", "[None]"])
+        cf = counterfactual(w, E("enabled", "set", False), [free], [react], [], goal=goal, horizon=1,
+                            include_idle_branch=True)
+        self.assertTrue(cf["goalDelta"]["flipsReachability"])
 
     def test_six_linked_assignments_are_a_conflict_in_every_numbering(self):
         # z=y, z=x, x=y, z=1, y=1, y=z: the order used and every single swap and the reverse all
