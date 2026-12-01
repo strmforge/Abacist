@@ -115,6 +115,29 @@ something fills it later on the path; an `exists` or `missing` test always count
 whose relation stayed inactive was never tested, so only that relation's `active` field
 matters. Values the rules actually produced are listed under `derived`.
 
+### Concurrent planning in Python
+
+`plan_concurrent()` searches by tick and reports the earliest goal witness in `minTicks`
+and the earliest proven witness in `minProvenTicks`. It keeps searching for proof when an
+early witness has missing hard facts or rule-order conflicts. `plans` contains the earliest
+witnesses from both groups without duplicates, and `provenPlans` contains only the earliest
+proven routes. A missing witness has a tick value of `None`. When a conflict-free proof is
+found, `dependsOnRuleOrder` is false for reachability even if a quicker route still lists
+its full conflicts under `writeConflicts`.
+
+With `require_hard_constraints=False`, a route can meet the goal despite a known hard
+violation, including at tick 0. If every returned route has a known violation, the status
+is `reachable_relaxed_constraints` and `provenReachable` is false. Each plan reports
+`firstInvariantViolationDepth` as the first tick that violated a hard path constraint,
+or `None`. Later recovery cannot clear an earlier path violation. Final hard constraints
+are checked at the goal witness.
+
+`max_joint_steps` limits the number of legal joint steps examined per state (default 4096).
+When the limit omits combinations, `jointStepEnumerationTruncated` and `truncated` are true.
+If no goal witness was found, the planner reports `undetermined_truncated` with
+`joint_step_budget_truncated`. With either search budget exhausted, reported minima apply
+to the routes found.
+
 ## The ledger
 
 A world is an ordered list of entries: `entity`, `relation`, `claim`, `closed`, `action`,

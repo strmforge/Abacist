@@ -144,7 +144,7 @@ class TestAgainstReference(unittest.TestCase):
             idle = rng.choice(["never", "when_stuck", "always"])
             want, err1 = outcome(ref.reachable, w, goal, acts, rules, cons, depth, idle=idle)
             got, err2 = outcome(plan, w, goal, acts, rules, cons, max_depth=depth, max_states=10 ** 6, idle=idle)
-            want_ticks, err3 = outcome(ref.reachable_concurrent, w, goal, acts, rules, cons, depth)
+            want_ticks, err3 = outcome(ref.concurrent_witness_times, w, goal, acts, rules, cons, depth)
             cp, err4 = outcome(plan_concurrent, w, goal, acts, rules, cons, max_ticks=depth)
             if err1 or err2 or err3 or err4:
                 continue                     # some step's rules cannot be applied in the order used
@@ -155,8 +155,9 @@ class TestAgainstReference(unittest.TestCase):
             for p in got["plans"]:
                 if not ref.path_is_acceptable(w, p["actionPath"], acts, rules, cons):
                     bad.append((case, "plan path not acceptable", p["actionPath"]))
-            if cp["minTicks"] != want_ticks:
-                bad.append((case, "plan_concurrent earliest", cp["minTicks"], want_ticks))
+            got_ticks = (cp["minTicks"], cp["minProvenTicks"])
+            if got_ticks != want_ticks:
+                bad.append((case, "plan_concurrent earliest witnesses", got_ticks, want_ticks))
             stepped += bool(want_len)
         self.assertEqual(bad, [])
         self.assertGreater(stepped, 40)
@@ -180,14 +181,19 @@ class TestAgainstReference(unittest.TestCase):
             targets = rng.sample(VARS, 2)
             goal = Goal("g", "g", [P(t, "eq", rng.choice([v for v in range(4) if v != w.vars[t]])) for t in targets])
             depth = rng.randint(1, 2)
-            want, e1 = outcome(ref.reachable_concurrent, w, goal, acts, rules, cons, depth)
-            got, e2 = outcome(plan_concurrent, w, goal, acts, rules, cons, max_ticks=depth)
-            seq, e3 = outcome(ref.reachable, w, goal, acts, rules, cons, depth)
-            if e1 or e2 or e3:
-                continue
-            if got["minTicks"] != want:
-                bad.append((case, got["minTicks"], want))
-            faster += want is not None and (seq[0] is None or want < seq[0])
+            for strict in (True, False):
+                want, e1 = outcome(ref.concurrent_witness_times, w, goal, acts, rules, cons, depth,
+                                   require_hard_constraints=strict)
+                got, e2 = outcome(plan_concurrent, w, goal, acts, rules, cons, max_ticks=depth,
+                                  require_hard_constraints=strict)
+                if e1 or e2:
+                    continue
+                got_ticks = (got["minTicks"], got["minProvenTicks"])
+                if got_ticks != want:
+                    bad.append((case, strict, got_ticks, want))
+                if strict and want[0] is not None:
+                    seq, error = outcome(ref.reachable, w, goal, acts, rules, cons, depth)
+                    faster += not error and (seq[0] is None or want[0] < seq[0])
         self.assertEqual(bad, [])
         self.assertGreater(faster, 12)
 

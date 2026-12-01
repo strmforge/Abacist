@@ -295,17 +295,21 @@ def plan_concurrent(
     allow_idle: bool = True,
     allow_wait_tick: bool = False,
     max_states: int = 4096,
+    max_joint_steps: int = 4096,
     max_hops: int = 4,
 ) -> dict[str, Any]:
     """Fewest-ticks plans when actors may act in the same tick.
 
-    Plans are found breadth-first by tick count, so the first plans reported use the fewest
-    ticks (the earliest the goal can hold). Path invariants are enforced as in `plan`, and
-    plans record hard-constraint facts that are still missing (`pendingHardPredicates`).
-    As in `plan`, a plan lists the rule-order conflicts on its own path (`writeConflicts`, step 0
-    included) and is then not proven, and `reachabilityStatus` is one of "proven",
-    "pending_facts", "pending_rule_order", "unreachable", "undetermined_truncated",
-    "undetermined_rule_order".
+    `minTicks` is the earliest returned goal witness. `minProvenTicks` is the earliest
+    witness with satisfied hard constraints throughout their required scope and no rule
+    conflicts. Breadth-first search continues past an earlier unproven witness. `plans`
+    includes both tiers without duplication, and `provenPlans` selects the earliest proven
+    tier. When truncated, the minima describe the routes found within the search budgets.
+
+    Each plan reports missing hard facts, its own `writeConflicts`, and the first hard
+    path-invariant violation depth. All three include evidence from tick 0. Relaxed search
+    can return a goal reached with known violations as `reachable_relaxed_constraints`.
+    `max_joint_steps` limits the legal joint steps enumerated per state.
     """
     init_prop = settle_initial(initial_state, prop_rules, max_hops=max_hops)
     init_chk = check(init_prop["finalState"], constraints)
@@ -314,37 +318,72 @@ def plan_concurrent(
             "initialWriteConflicts": init_prop["writeConflicts"]}
     init_conflicts = _step_write_conflicts(init_prop["writeConflicts"], 0)
     if require_hard_constraints and init_bad:
-        return {**base, "reachable": False, "plans": [], "minTicks": None, "statesExpanded": 0, "truncated": False,
+        return {**base, "reachable": False, "plans": [], "provenPlans": [], "minTicks": None, "minProvenTicks": None,
+                "statesExpanded": 0, "truncated": False, "jointStepEnumerationTruncated": False,
                 "provenReachable": False, "writeConflictSteps": 0,
                 "reachabilityStatus": "undetermined_rule_order" if init_conflicts else "unreachable",
                 "dependsOnRuleOrder": bool(init_conflicts),
                 "failureReasonCodes": ["hard_constraint_conflict"]}
-    if goal.is_satisfied(init_prop["finalState"]) and (not require_hard_constraints or init_chk["hardConstraintsOk"]):
-        pend = sorted(init_chk["unknownHardPredicates"])
-        proven = not pend and not init_conflicts
-        return {**base, "reachable": True, "minTicks": 0, "statesExpanded": 0, "truncated": False,
-                "provenReachable": proven, "writeConflictSteps": 0,
-                "reachabilityStatus": "proven" if proven else "pending_rule_order" if init_conflicts else "pending_facts",
-                "dependsOnRuleOrder": bool(init_conflicts),
-                "plans": [{"jointPath": [], "totalCost": 0.0, "pendingHardPredicates": pend,
-                           "hardConstraintsProvenOk": proven, "writeConflicts": list(init_conflicts),
-                           "finalState": init_prop["finalState"]}],
-                "failureReasonCodes": []}
-    # Start from step 0 (`settle_initial`), the state just checked, as `plan` and the simulators do.
-    queue = deque([(init_prop["finalState"].clone(), [], set(), 0.0, tuple(sorted(init_unknown)), init_conflicts)])
-    conflict_steps = 0
-    seen: dict[tuple[Any, ...], float] = {}
+
     plans: list[dict[str, Any]] = []
-    min_ticks = None
+    min_ticks: int | None = None
+    min_proven_ticks: int | None = None
+    has_pending_facts = has_pending_order = False
+
+    def record_goal(
+        state: WorldState, chk: dict[str, Any], path: list[dict[str, str]], cost: float,
+        path_pending: tuple[str, ...], conflicts: tuple[dict[str, Any], ...], first_violation: int | None,
+    ) -> None:
+        nonlocal min_ticks, min_proven_ticks, has_pending_facts, has_pending_order
+        if not goal.is_satisfied(state) or (require_hard_constraints and not chk["hardConstraintsOk"]):
+            return
+        depth = len(path)
+        pending = sorted(set(path_pending) | set(chk["unknownHardPredicates"]))
+        proven = chk["hardConstraintsProvenOk"] and not pending and not conflicts and first_violation is None
+        if min_ticks is None:
+            min_ticks = depth
+        if proven and min_proven_ticks is None:
+            min_proven_ticks = depth
+        if depth != min_ticks and not (proven and depth == min_proven_ticks):
+            return
+
+        first_conflict = conflicts[0]["step"] if conflicts else depth + 1
+        known_violation = ((first_violation is not None and first_violation < first_conflict)
+                           or (not conflicts and not chk["hardConstraintsOk"]))
+        if not proven and not known_violation:
+            has_pending_facts |= not conflicts
+            has_pending_order |= bool(conflicts)
+        plans.append({"jointPath": path, "totalCost": cost, "pendingHardPredicates": pending,
+                      "hardConstraintsProvenOk": proven, "writeConflicts": list(conflicts),
+                      "firstInvariantViolationDepth": first_violation, "finalState": state})
+
+    def can_expand(
+        depth: int, path_pending: tuple[str, ...], conflicts: tuple[dict[str, Any], ...],
+        first_violation: int | None,
+    ) -> bool:
+        if depth >= max_ticks or (min_proven_ticks is not None and depth >= min_proven_ticks):
+            return False
+        # Only recoverable evidence gaps are worth exploring after finding a goal witness.
+        return min_ticks is None or depth < min_ticks or not (path_pending or conflicts or first_violation is not None)
+
+    initial = init_prop["finalState"]
+    init_pending = tuple(sorted(init_unknown))
+    init_violation = 0 if init_bad else None
+    record_goal(initial, init_chk, [], 0.0, init_pending, init_conflicts, init_violation)
+    queue = deque([(initial, [], set(), 0.0, init_pending, init_conflicts, init_violation)])
+    seen: dict[tuple[Any, ...], float] = {}
+    conflict_steps = 0
     expanded = 0
-    truncated = False
+    state_truncated = joint_truncated = False
     rejections: set[str] = set()
     while queue:
         _checkpoint()
-        st, path, used, cost, pending, path_conflicts = queue.popleft()
-        if len(path) >= max_ticks or (min_ticks is not None and len(path) >= min_ticks):
+        st, path, used, cost, pending, path_conflicts, first_violation = queue.popleft()
+        if not can_expand(len(path), pending, path_conflicts, first_violation):
             continue
-        js = enumerate_joint_steps(st, actions, constraints, used_non_repeatable=used, allow_idle=allow_idle)
+        js = enumerate_joint_steps(st, actions, constraints, used_non_repeatable=used,
+                                   allow_idle=allow_idle, max_joint_steps=max_joint_steps)
+        joint_truncated |= js["truncated"]
         choices: list[tuple[Action, ...]] = list(js["jointSteps"])
         if allow_wait_tick:
             choices.append(())
@@ -352,57 +391,68 @@ def plan_concurrent(
             nxt, prop, chk = _apply_joint(st, chosen, prop_rules, constraints, max_hops)
             step_conflicts = prop["writeConflicts"]
             new_conflicts = path_conflicts
+            depth = len(path) + 1
             if step_conflicts:
                 conflict_steps += 1
-                new_conflicts += _step_write_conflicts(step_conflicts, len(path) + 1)
+                new_conflicts += _step_write_conflicts(step_conflicts, depth)
             inv_bad, inv_unknown = _path_invariant_status(chk, constraints)
             new_path = path + [{a.actor: a.id for a in sorted(chosen, key=lambda a: a.actor)}]
             if require_hard_constraints and inv_bad:
                 rejections.update(inv_bad)
                 continue
+            new_violation = first_violation
+            if new_violation is None and inv_bad:
+                new_violation = depth
             new_pending = tuple(sorted(set(pending) | set(inv_unknown)))
             new_cost = round(cost + sum(a.cost for a in chosen), 4)
-            if goal.is_satisfied(nxt) and (not require_hard_constraints or chk["hardConstraintsOk"]):
-                pend = sorted(set(new_pending) | set(chk["unknownHardPredicates"]))
-                plans.append({"jointPath": new_path, "totalCost": new_cost, "pendingHardPredicates": pend,
-                              "hardConstraintsProvenOk": chk["hardConstraintsOk"] and not pend and not new_conflicts,
-                              "writeConflicts": list(new_conflicts), "finalState": nxt})
-                min_ticks = len(new_path) if min_ticks is None else min(min_ticks, len(new_path))
+            record_goal(nxt, chk, new_path, new_cost, new_pending, new_conflicts, new_violation)
+            if not can_expand(depth, new_pending, new_conflicts, new_violation):
                 continue
             new_used = used | {a.id for a in chosen if not a.repeatable}
-            key = (nxt.canonical_signature(), frozenset(new_used), new_pending, bool(new_conflicts))
+            conflict_depth = new_conflicts[0]["step"] if new_conflicts else None
+            key = (nxt.canonical_signature(), frozenset(new_used), new_pending, conflict_depth, new_violation)
             if key in seen and seen[key] <= new_cost:
                 continue
             if expanded >= max_states:
-                truncated = True
+                state_truncated = True
                 continue
             seen[key] = new_cost
             expanded += 1
-            queue.append((nxt, new_path, new_used, new_cost, new_pending, new_conflicts))
+            queue.append((nxt, new_path, new_used, new_cost, new_pending, new_conflicts, new_violation))
     plans.sort(key=lambda p: (len(p["jointPath"]), p["totalCost"], json.dumps(p["jointPath"], sort_keys=True)))
+    proven_plans = [p for p in plans if p["hardConstraintsProvenOk"]]
     codes = []
+    truncated = state_truncated or joint_truncated
     order_dependent_search = bool(conflict_steps or init_conflicts)
-    has_conflict_free_plan = any(not p["writeConflicts"] for p in plans)
-    proven_reachable = any(p["hardConstraintsProvenOk"] for p in plans)
     if not plans:
         if order_dependent_search:
             codes.append("rule_order_dependent")
         if rejections:
             codes.append("hard_constraint_conflict")
-        if truncated:
+        if state_truncated:
             codes.append("state_budget_truncated")
+        if joint_truncated:
+            codes.append("joint_step_budget_truncated")
         if not codes:
             codes.append("no_legal_combination_within_ticks")
-    status = (("undetermined_truncated" if truncated
-               else "undetermined_rule_order" if order_dependent_search else "unreachable") if not plans
-              else "proven" if proven_reachable
-              else "pending_facts" if has_conflict_free_plan
-              else "pending_rule_order")
-    return {**base, "reachable": bool(plans), "minTicks": min_ticks, "plans": plans,
+        status = ("undetermined_truncated" if truncated else
+                  "undetermined_rule_order" if order_dependent_search else "unreachable")
+        depends_on_rule_order = order_dependent_search
+    elif proven_plans:
+        status, depends_on_rule_order = "proven", False
+    elif has_pending_facts:
+        status, depends_on_rule_order = "pending_facts", False
+    elif has_pending_order:
+        status, depends_on_rule_order = "pending_rule_order", True
+    else:
+        status = "reachable_relaxed_constraints"
+        depends_on_rule_order = all(p["writeConflicts"] for p in plans)
+    return {**base, "reachable": bool(plans), "minTicks": min_ticks, "minProvenTicks": min_proven_ticks,
+            "plans": plans, "provenPlans": proven_plans,
             "reachabilityStatus": status, "writeConflictSteps": conflict_steps,
-            "dependsOnRuleOrder": not has_conflict_free_plan if plans else order_dependent_search,
-            "provenReachable": proven_reachable,
-            "statesExpanded": expanded, "truncated": truncated, "failureReasonCodes": codes}
+            "dependsOnRuleOrder": depends_on_rule_order, "provenReachable": bool(proven_plans),
+            "statesExpanded": expanded, "truncated": truncated, "jointStepEnumerationTruncated": joint_truncated,
+            "failureReasonCodes": codes}
 
 
 def actor_threads(branch: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:

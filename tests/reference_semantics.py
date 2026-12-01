@@ -39,6 +39,12 @@ their absolute magnitudes is below 100 million. An unset field starts at zero. A
 `active` converts each addition back to a boolean and does not qualify. Chosen actions apply
 in (actor, id) order, then all rules.
 
+Concurrent search records two earliest ticks. A structural witness meets the goal and has no
+false hard constraint in its required scope, unless the search admits violations. A proven
+witness also has no unknown hard constraint in its required scope and no rule-order conflict.
+Path-constraint evidence and rule conflicts include tick 0 and every state through the witness.
+Final constraints are evaluated only at the witness.
+
 Verdict of one run (a hypothesis world and an action path), three-valued: "excluded" when a hard
 path constraint is false in a state strictly before the first state whose values depend on rule
 order (a conflict at step 0 or in the rules after any step), or, with no such state at all, when
@@ -486,19 +492,30 @@ def interfere(a: Any, b: Any, state: WorldState) -> bool:
     return bool(set(wa) & _reads_of(b) or set(wb) & _reads_of(a))
 
 
-def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules: list[Any],
-                         constraints: list[Constraint], ticks: int) -> int | None:
-    start, _ = settle(state, rules)
-    if verdict(start, constraints, "path") == "false":
-        return None
-    frontier = [(start, frozenset())]
-    for t in range(ticks + 1):
-        if any(goal.is_satisfied(st) and verdict(st, constraints, "final") != "false" for st, _ in frontier):
-            return t
-        if t == ticks:
+def concurrent_witness_times(
+    state: WorldState, goal: Any, actions: list[Any], rules: list[Any],
+    constraints: list[Constraint], ticks: int, *, require_hard_constraints: bool = True,
+) -> tuple[int | None, int | None]:
+    """Enumerate joint paths without deduplication to find the first witness in each tier."""
+    start, start_conflicts = settle(state, rules)
+    start_verdict = verdict(start, constraints, "path")
+    if require_hard_constraints and start_verdict == "false":
+        return None, None
+    first_structural = None
+    frontier = [(start, frozenset(), not start_conflicts and start_verdict == "true")]
+    for tick in range(ticks + 1):
+        for st, _, path_proven in frontier:
+            if not goal.is_satisfied(st):
+                continue
+            final_verdict = verdict(st, constraints, "final")
+            if first_structural is None and (not require_hard_constraints or final_verdict != "false"):
+                first_structural = tick
+            if path_proven and final_verdict == "true":
+                return first_structural, tick
+        if tick == ticks:
             break
         nxt = []
-        for st, used in frontier:
+        for st, used, path_proven in frontier:
             by_actor: dict[str, list[Any]] = {}
             for a in _legal(st, actions, used):
                 by_actor.setdefault(a.actor, []).append(a)
@@ -507,14 +524,21 @@ def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules
                 if not chosen or any(interfere(x, y, st) for x, y in itertools.combinations(chosen, 2)):
                     continue
                 effects = [e for a in sorted(chosen, key=lambda a: (a.actor, a.id)) for e in a.effects]
-                st2, _ = step(st, effects, rules)
-                if verdict(st2, constraints, "path") == "false":
+                st2, conflicts = step(st, effects, rules)
+                path_verdict = verdict(st2, constraints, "path")
+                if require_hard_constraints and path_verdict == "false":
                     continue
-                nxt.append((st2, used | {a.id for a in chosen}))
+                nxt.append((st2, used | {a.id for a in chosen}, path_proven and not conflicts and path_verdict == "true"))
         frontier = nxt
-    return None
+    return first_structural, None
+
+
+def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules: list[Any],
+                         constraints: list[Constraint], ticks: int) -> int | None:
+    return concurrent_witness_times(state, goal, actions, rules, constraints, ticks)[0]
 
 
 __all__ = ["location", "read", "same", "propagate", "settle", "step", "verdict", "reachable", "all_paths",
            "replay", "replay_joint", "verdict_of", "path_is_acceptable", "run_verdict", "run_verdict_joint",
-           "any_conflict_within", "all_runs", "probe_outcomes", "interfere", "reachable_concurrent"]
+           "any_conflict_within", "all_runs", "probe_outcomes", "interfere", "reachable_concurrent",
+           "concurrent_witness_times"]
