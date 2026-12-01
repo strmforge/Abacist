@@ -38,6 +38,11 @@
 
 - The `abacist` CLI reads and writes the same ledgers as MCP and emits JSON answers.
   `--max-seconds` stops a foreground search cooperatively.
+- MCP and the CLI require a complete `id@revision` for reads and writes. When an
+  incomplete handle identifies a world, the error includes its current complete handle.
+  For handoffs, pass the original `world` field verbatim.
+- `abacist record --entries-json` takes a literal JSON list as an alternative to
+  a file or standard input. The same entries at the same revision produce the same handle.
 - MCP and CLI concurrent queries accept `max_joint_steps` from 1 to 16,384 per state,
   with a default of 4,096.
 - Long MCP searches can return a job id after `wait_seconds`. Use `job_status` to retrieve

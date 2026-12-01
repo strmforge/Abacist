@@ -102,6 +102,54 @@ class TestServer(unittest.TestCase):
 
 @unittest.skipIf(Client is None, "mcp SDK not installed")
 class TestStdio(unittest.TestCase):
+    def test_incomplete_handles_match_cli_errors_and_preserve_history(self) -> None:
+        source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+        cli_env = {**os.environ, **source_env}
+        with tempfile.TemporaryDirectory() as root:
+            server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "abacist.mcp_server",
+                                                                        "--root", root], env=source_env)
+            command = [sys.executable, "-B", "-m", "abacist.cli", "--root", root]
+            entries = migration_world()
+            follow_up = [{"kind": "claim", "id": "new_fact", "ref": "var.ready", "value": True,
+                          "evidence": "observed", "source": "readback"}]
+            literal = json.dumps(follow_up)
+            show = {"section": "entries"}
+
+            async def go():
+                async with Client(server, read_timeout_seconds=10) as c:
+                    empty = payload(await c.call_tool("world_new", {"title": "release"}))["world"]
+                    current = payload(await c.call_tool("world_record", {"world": empty, "entries": entries}))["world"]
+                    wid, rev = current.split("@")
+                    shortened_id = wid.rsplit("-", 1)[0]
+                    for bad in (f"{shortened_id}@{rev}", wid, f"{wid}@{rev[:-4]}", empty[:-4]):
+                        for name, args, cli_args in (
+                            ("world_show", show, ("show", bad, "--section", "entries")),
+                            ("world_record", {"entries": follow_up}, ("record", bad, "--entries-json", literal)),
+                            ("ask_concurrent", {"goal": "migrated"}, ("ask-concurrent", bad, "migrated")),
+                        ):
+                            with self.subTest(handle=bad, tool=name):
+                                mcp_error = await c.call_tool(name, {"world": bad, **args})
+                                cli_error = subprocess.run([*command, *cli_args], capture_output=True,
+                                                           timeout=10, env=cli_env)
+                                self.assertEqual(cli_error.returncode, 1)
+                                self.assertTrue(mcp_error.is_error)
+                                message = json.loads(cli_error.stdout)["error"]
+                                self.assertEqual(mcp_error.content[0].text, message)
+                                self.assertIn("complete world handle (id@revision)", message)
+                                self.assertIn("world field verbatim from the previous response", message)
+                                self.assertIn(current, message)
+
+                    for handle, expected in ((empty, []), (current, entries)):
+                        mcp_show = payload(await c.call_tool("world_show", {"world": handle, **show}))
+                        cli_show = subprocess.run([*command, "show", handle, "--section", "entries"],
+                                                  capture_output=True, check=True, timeout=10, env=cli_env)
+                        self.assertEqual(mcp_show, {"world": handle, "entries": expected})
+                        self.assertEqual(json.loads(cli_show.stdout), mcp_show)
+                    listed = payload(await c.call_tool("world_list", {}))
+                    self.assertEqual([row["world"] for row in listed["worlds"]], [current])
+
+            run(go())
+
     def test_concurrent_tool_matches_cli_on_the_same_revision(self) -> None:
         limit = 16_384
         with tempfile.TemporaryDirectory() as root:

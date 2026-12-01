@@ -61,8 +61,9 @@ class Service:
 
     def open_world(self, world: str) -> tuple[str, list[dict[str, Any]], Built]:
         try:
+            self.store.require_full_handle(world)
             wid, rev, entries, _ = self.store.load(world)
-            return f"{wid}@{rev[:16]}", entries, build(entries)
+            return self.store.handle(wid, rev), entries, build(entries)
         except (UnknownWorld, ValueError, WorldError) as exc:
             raise UsageError(str(exc)) from exc
 
@@ -92,6 +93,7 @@ class Service:
         if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
             raise UsageError("entries must be a list of objects")
         try:
+            self.store.require_full_handle(world)
             new = self.store.append(world, entries)
         except (StaleRevision, WorldError, UnknownWorld, ValueError) as exc:
             raise UsageError(str(exc)) from exc

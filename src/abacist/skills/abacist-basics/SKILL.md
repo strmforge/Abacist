@@ -10,9 +10,14 @@ what is missing, and what each answer rests on. It never fills a gap for you.
 
 ## 1. Open or create a world
 
-- `world_list`, or `world_new(title)`. Every call takes and returns a handle `id@revision`.
-- Always pass the handle you received last. A write against an older revision is refused;
-  read the world again (`world_show`) and redo the change.
+- Use `world_list` to find current handles or `world_new(title)` to create a world.
+- When handing a world to another agent, pass the response's `world` field verbatim.
+  It contains the complete `id@revision`, including the ID suffix and the full revision.
+  If a handle is incomplete, recover the original `world` field from the previous response.
+  The error can show a current handle for reference.
+- Read a historical revision with its complete handle. To write, use the handle you last
+  read. If it is stale, use `world_list` or `abacist list` to find the current handle,
+  inspect it, and reconsider the proposed change.
 
 ## 2. Record what you know, with where it came from
 
@@ -37,6 +42,25 @@ One `world_record` call takes a list of entries:
 - Every entry's `id` uses ASCII letters, digits, `_`, `-` and `:` only, starts with a letter,
   digit or `_`, and has at most 128 characters. No dots: dots separate the parts of a
   reference (`c_db_1`, not `db.c1`).
+
+### From the command line
+
+Choose one source for `abacist record`. Give a JSON file, use `-` or omit the source
+to read stdin, or pass a literal JSON list with `--entries-json`.
+The following commands replace claim `c1` about `var.ready`. Use the exact `world`
+field from your own response and the entries you want to record.
+
+In Git Bash or PowerShell 7, pass the JSON in a single-quoted argument.
+
+```bash
+abacist record 'release-rehearsal-a1b2c3@94e00df5b5e4856c' --entries-json '[{"kind":"claim","id":"c2","ref":"var.ready","value":true,"evidence":"observed","source":"校验输出 \"通过\"","supersedes":["c1"]}]'
+```
+
+In Windows PowerShell 5.1, use `--%` before the JSON option to pass the quotes through.
+
+```powershell
+abacist record 'release-rehearsal-a1b2c3@94e00df5b5e4856c' --% --entries-json "[{\"kind\":\"claim\",\"id\":\"c2\",\"ref\":\"var.ready\",\"value\":true,\"evidence\":\"observed\",\"source\":\"校验输出 \\\"通过\\\"\",\"supersedes\":[\"c1\"]}]"
+```
 
 ### Unknown is not false
 

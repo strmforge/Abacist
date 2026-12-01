@@ -5,14 +5,16 @@ JSON object (or, for `guide`, the guide text) on standard output:
 
     abacist new "release"                         -> {"world": "release-1a2b3c@..."}
     abacist record <handle> entries.json          (or "-" to read the entries from stdin)
+    abacist record <handle> --entries-json '[...]'
     abacist ask <handle> migrated
     abacist ask <handle> --when '[["entity.db.schema", "eq", 2]]'
     abacist ask-concurrent <handle> migrated --max-ticks 3
     abacist what-if <handle> --changes @changes.json --goals '["migrated"]'
 
-Arguments that take JSON accept the text itself or "@file". Exit status: 0 on success; 1 when
-the request is refused (the JSON has "error"); 3 when a search is stopped by --max-seconds
-(the JSON has "error" and "stopped": true); 2 for a malformed command line.
+Most JSON options accept literal JSON or "@file". --entries-json takes a literal JSON list.
+The exit status is 0 on success, 1 when the request is refused (the JSON has "error"),
+3 when --max-seconds stops a search (the JSON has "error" and "stopped" set to true),
+or 2 for a malformed command line.
 """
 from __future__ import annotations
 
@@ -29,8 +31,8 @@ from .service import MAX_JOINT_STEPS, Service, UsageError
 from .store import Store
 
 
-def _json_arg(text: str, what: str) -> Any:
-    if text.startswith("@"):
+def _json_arg(text: str, what: str, *, allow_file: bool = True) -> Any:
+    if allow_file and text.startswith("@"):
         try:
             text = Path(text[1:]).read_text(encoding="utf-8")
         except OSError as exc:
@@ -70,7 +72,9 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("title")
     s = sub.add_parser("record", help="append entries (a JSON list) to a world")
     s.add_argument("world", help="handle '<id>@<revision>' you last received")
-    s.add_argument("entries", nargs="?", default="-", help="JSON file with the entries, or '-' for stdin (default)")
+    entry_source = s.add_mutually_exclusive_group()
+    entry_source.add_argument("entries", nargs="?", help="JSON file with the entries, or '-' for stdin (default)")
+    entry_source.add_argument("--entries-json", help="JSON list of entries supplied directly")
     s = sub.add_parser("show", help="show a world")
     s.add_argument("world")
     s.add_argument("--section", default="summary", choices=["summary", "claims", "entries"])
@@ -126,8 +130,12 @@ def run(args: argparse.Namespace, svc: Service) -> Any:
     if c == "new":
         return svc.world_new(args.title)
     if c == "record":
-        text = sys.stdin.read() if args.entries == "-" else "@" + args.entries
-        entries = json.loads(text) if args.entries == "-" else _json_arg(text, "entries")
+        if args.entries_json is not None:
+            entries = _json_arg(args.entries_json, "--entries-json", allow_file=False)
+        elif args.entries in (None, "-"):
+            entries = _json_arg(sys.stdin.read(), "entries", allow_file=False)
+        else:
+            entries = _json_arg("@" + args.entries, "entries")
         return svc.world_record(args.world, entries)
     if c == "show":
         return svc.world_show(args.world, args.section, args.prefix)
@@ -170,9 +178,6 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     except UsageError as exc:
         _emit({"error": str(exc)})
-        return 1
-    except json.JSONDecodeError as exc:
-        _emit({"error": f"entries: not valid JSON ({exc.msg} at line {exc.lineno} column {exc.colno})"})
         return 1
 
 

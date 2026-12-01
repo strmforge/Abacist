@@ -23,6 +23,8 @@ from typing import Any
 from .world import WorldError, canonical, revisions, validate_entries
 
 _WORLD_ID = re.compile(r"^[a-z0-9][a-z0-9\-]{0,63}$")
+_REVISION = re.compile(r"[0-9a-f]{8,64}")
+_HANDLE_REVISION_LENGTH = 16
 FORMAT = "abacist-world/1"
 
 
@@ -47,7 +49,7 @@ def parse_handle(handle: str) -> tuple[str, str | None]:
     wid, _, rev = handle.strip().partition("@")
     if not _WORLD_ID.match(wid):
         raise UnknownWorld(f"not a world id: {wid!r}")
-    if rev and not re.fullmatch(r"[0-9a-f]{8,64}", rev):
+    if rev and not _REVISION.fullmatch(rev):
         raise ValueError(f"not a revision: {rev!r}")
     return wid, (rev or None)
 
@@ -105,7 +107,35 @@ class Store:
     def handle(self, wid: str, rev: str | None = None) -> str:
         if rev is None:
             rev = self._read(wid)[2][-1]
-        return f"{wid}@{rev[:16]}"
+        return f"{wid}@{rev[:_HANDLE_REVISION_LENGTH]}"
+
+    def require_full_handle(self, handle: str) -> None:
+        """Refuse shortened handles for CLI and MCP without choosing a revision."""
+        wid, _, rev = handle.strip().partition("@")
+        message = ("A complete world handle (id@revision) is required. "
+                   "Copy the world field verbatim from the previous response.")
+        if not _WORLD_ID.fullmatch(wid):
+            raise ValueError(message)
+
+        if self._path(wid).is_file():
+            if len(rev) >= _HANDLE_REVISION_LENGTH and _REVISION.fullmatch(rev):
+                return
+            candidates = [self.handle(wid)]
+        else:
+            candidates = []
+            for path in sorted(self.root.glob(f"{wid}*.jsonl")):
+                candidate = path.stem
+                slug, _, suffix = candidate.rpartition("-")
+                if (path.is_file() and candidate.startswith(wid) and re.fullmatch(r"[0-9a-f]{6}", suffix)
+                        and (wid == slug or wid.startswith(f"{slug}-"))):
+                    candidates.append(self.handle(candidate))
+
+        if len(candidates) == 1:
+            raise ValueError(f"{message} The current world handle is {candidates[0]}.")
+        if candidates:
+            raise ValueError(f"{message} Multiple worlds match the shortened ID. "
+                             f"The current handles are {', '.join(candidates)}.")
+        raise ValueError(f"{message} No world matches ID {wid!r}.")
 
     def list(self) -> list[dict[str, Any]]:
         out = []
@@ -114,7 +144,7 @@ class Store:
                 header, entries, revs = self._read(p.stem)
             except (ValueError, KeyError, json.JSONDecodeError):
                 continue
-            out.append({"world": f"{p.stem}@{revs[-1][:16]}", "title": header.get("title", ""),
+            out.append({"world": self.handle(p.stem, revs[-1]), "title": header.get("title", ""),
                         "entries": len(entries)})
         return out
 
@@ -146,7 +176,7 @@ class Store:
             # Normalise through JSON so stored entries hash the same way after reading back.
             normalised = [json.loads(canonical(e)) for e in new_entries]
             self._write_atomic(wid, header, entries + normalised)
-        return f"{wid}@{revisions(entries + normalised)[-1][:16]}"
+        return self.handle(wid, revisions(entries + normalised)[-1])
 
     @contextlib.contextmanager
     def _lock(self, wid: str, timeout: float = 10.0):

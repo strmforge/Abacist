@@ -266,17 +266,26 @@ abacist --root ./worlds simulate <handle> --horizon 3
 abacist guide abacist-basics
 ```
 
-Arguments that take JSON accept the text itself or `@file`. Searches accept `--max-seconds`
-to stop after a time limit. Exit status: 0 on success, 1 when the request is refused (the JSON
-has `"error"`), 3 when a search was stopped by `--max-seconds`, 2 for a malformed command.
+Most JSON options accept literal JSON or `@file`. For `record`, choose a JSON file, `-`
+(or no source argument) to read standard input, or `--entries-json` with a literal JSON list.
+The [basics guide](src/abacist/skills/abacist-basics/SKILL.md#from-the-command-line) shows
+single-command examples for Git Bash and PowerShell. Searches accept `--max-seconds`
+to stop after a time limit. Exit status is 0 on success, 1 for a refusal (with `"error"` in
+the JSON), 3 for a stopped search, or 2 for a malformed command.
 
 ### Hand off a world from MCP to the CLI
 
-Point the MCP server and CLI at the same world directory. Pass the receiving agent the
-`id@revision` handle, the question and any new evidence. The receiving agent can read
-`abacist guide abacist-basics`, inspect the claims with `abacist show <handle> --section claims`,
-add a correction with `abacist record <handle> correction.json`, and ask using the new handle
-returned by the write. The earlier revision can still be queried.
+Point the MCP server and CLI at the same world directory. Give the receiving agent the
+question and evidence, and pass the exact `world` field (`id@revision`) from the previous
+response verbatim. Keep the full ID, including its suffix, and the full revision. An incomplete
+handle is refused. If the world can be identified, the error shows its current complete handle
+for reference. Retrieve the original `world` field to replay the intended revision.
+
+The receiving agent can read `abacist guide abacist-basics` and inspect the claims with
+`abacist show <handle> --section claims`. Record new evidence with
+`abacist record <handle> correction.json` or `--entries-json`, then pass the write's
+`world` field to the next query. A complete historical handle still reads that revision.
+Use `world_list` or `abacist list` to get the current handle explicitly.
 
 Run the [MCP-to-CLI handoff example](examples/mcp_cli_handoff.py) from a checkout with the
 MCP extra installed:

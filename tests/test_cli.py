@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import unittest
 from pathlib import Path
 
 from abacist.cli import main
+from abacist.store import Store
 from test_concurrent_evidence import parallel_release_world
 from test_ledger import migration_world
 
@@ -97,6 +99,67 @@ class TestCli(unittest.TestCase):
                 code, out = cli("--root", self.root, *argv, stdin=stdin)
                 self.assertEqual(code, 1)
                 self.assertIn(needle, out["error"])
+
+    def test_shortened_id_reports_ambiguity(self) -> None:
+        store = Store(self.root)
+        first = store.create("Release", world_id="release-a1b2c3")
+        second = store.create("Release", world_id="release-a1b2c4")
+        store.create("Release candidate", world_id="release-candidate-a1b2c3")
+        shortened = f"release-a1b2c@{first.split('@')[1]}"
+        code, result = cli("--root", self.root, "show", shortened)
+        self.assertEqual(code, 1)
+        self.assertIn("complete world handle (id@revision)", result["error"])
+        self.assertIn("Multiple worlds", result["error"])
+        self.assertIn(first, result["error"])
+        self.assertIn(second, result["error"])
+        self.assertNotIn("release-candidate-", result["error"])
+
+    def test_inline_json_matches_file_and_stdin_from_same_revision(self) -> None:
+        world = self.new(migration_world())
+        entry = {"kind": "claim", "id": "handoff", "ref": "var.ready", "value": True,
+                 "evidence": "observed", "source": '校验输出 "通过"'}
+        literal = json.dumps([entry], ensure_ascii=False)
+        with tempfile.TemporaryDirectory() as scratch:
+            entries_file = Path(scratch, "evidence.json")
+            entries_file.write_text(literal, encoding="utf-8")
+            results = []
+            for name, args, stdin in (
+                ("file", (str(entries_file),), ""),
+                ("inline", ("--entries-json", literal), ""),
+                ("stdin", ("-",), literal),
+            ):
+                with self.subTest(source=name):
+                    root = shutil.copytree(self.root, Path(scratch, name))
+                    code, result = cli("--root", str(root), "record", world, *args, stdin=stdin)
+                    self.assertEqual(code, 0, result)
+                    code, shown = cli("--root", str(root), "show", result["world"], "--section", "entries")
+                    self.assertEqual(code, 0)
+                    self.assertEqual(shown["entries"][-1], entry)
+                    results.append(result)
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0], results[2])
+
+    def test_record_rejects_multiple_sources(self) -> None:
+        world = self.new(migration_world())
+        for args in (("entries.json", "--entries-json", "[]"),
+                     ("-", "--entries-json", "[]"),
+                     ("entries.json", "-"),
+                     ("entries.json", "-", "--entries-json", "[]")):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as exc:
+                    cli("--root", self.root, "record", world, *args)
+                self.assertEqual(exc.exception.code, 2)
+                self.assertRegex(stderr.getvalue(), r"not allowed with|unrecognized arguments")
+        self.assertEqual(Store(self.root).list()[0]["world"], world)
+
+    def test_record_inline_requires_a_literal_json_list(self) -> None:
+        world = self.new(migration_world())
+        for text, message in (("@entries.json", "not valid JSON"), ("{}", "list of objects")):
+            with self.subTest(text=text):
+                code, result = cli("--root", self.root, "record", world, "--entries-json", text)
+                self.assertEqual(code, 1)
+                self.assertIn(message, result["error"])
+        self.assertEqual(Store(self.root).list()[0]["world"], world)
 
     def test_concurrent_search_distinguishes_the_two_budget_limits(self) -> None:
         h = self.new(parallel_release_world())

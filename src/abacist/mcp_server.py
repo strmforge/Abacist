@@ -102,11 +102,16 @@ class SkillsExtension(Extension):
 
 
 # ---------------------------------------------------------------- server
+def _usage_error_result(exc: UsageError) -> mcp_types.CallToolResult:
+    # An explicit tool error preserves the same diagnostic as the CLI.
+    return mcp_types.CallToolResult(is_error=True, content=[mcp_types.TextContent(type="text", text=str(exc))])
+
+
 def _tool_errors(fn: Callable[[], Any]) -> Any:
     try:
         return fn()
     except UsageError as exc:
-        raise ToolError(str(exc)) from exc
+        return _usage_error_result(exc)
 
 
 def create_server(store: Store | None = None, *, task_after: float = 2.0, task_ttl_ms: int = 3_600_000,
@@ -133,13 +138,13 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
     server = MCPServer("abacist", title="Abacist", version=__version__, instructions=INSTRUCTIONS,
                        extensions=[SkillsExtension(svc.skills), tasks], lifespan=lifespan)
 
-    async def search(tool: str, compute: Callable[[], dict[str, Any]], wait_seconds: float) -> dict[str, Any]:
+    async def search(tool: str, compute: Callable[[], dict[str, Any]], wait_seconds: float) -> Any:
         if not 0 <= wait_seconds <= 3600:
             raise ToolError("wait_seconds must be between 0 and 3600")
         try:
             return await jobs.run_plain(tool, compute, wait_seconds)
         except UsageError as exc:
-            raise ToolError(str(exc)) from exc
+            return _usage_error_result(exc)
         except SearchCancelled as exc:
             raise ToolError(f"search stopped: {exc}") from exc
 
