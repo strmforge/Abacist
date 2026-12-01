@@ -157,7 +157,7 @@ def _json_number_form(value: Any) -> Any:
     while `true` and `1` (a boolean and a number) do not."""
     if isinstance(value, bool) or value is None or isinstance(value, str):
         return value
-    if isinstance(value, float) and value.is_integer() and abs(value) < 2 ** 53:
+    if isinstance(value, float) and value.is_integer():
         return int(value)
     if isinstance(value, (list, tuple)):
         return [_json_number_form(v) for v in value]
@@ -611,13 +611,18 @@ def _firings_interact(hop_effects: list[tuple[Any, Any, list["StateEffect"]]]) -
     return False
 
 
-def _exact_4dp(value: Any) -> bool:
-    """Is `value` a number that is exactly the double nearest some 4-decimal number, of modest size?"""
+_ACCUMULATION_LIMIT = 100_000_000
+
+
+def _four_decimal_units(value: Any) -> int | None:
+    """Return the number of ten-thousandths for a small 4-decimal operand."""
     try:
         f = float(value)
-    except (TypeError, ValueError):
-        return False
-    return math.isfinite(f) and abs(f) < 1e8 and round(f, 4) == f
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or abs(f) >= _ACCUMULATION_LIMIT or round(f, 4) != f:
+        return None
+    return round(f * 10_000)
 
 
 def _accumulation_commutes(pre: "WorldState", groups_effects: list[list["StateEffect"]]) -> bool:
@@ -634,7 +639,7 @@ def _accumulation_commutes(pre: "WorldState", groups_effects: list[list["StateEf
     """
     kind_of: dict[str, str] = {}
     target_ref: dict[str, str] = {}
-    totals: dict[str, float] = {}
+    totals: dict[str, int] = {}
     for effs in groups_effects:
         for e in effs:
             if e.op in ("add", "add_ref"):
@@ -659,18 +664,18 @@ def _accumulation_commutes(pre: "WorldState", groups_effects: list[list["StateEf
                 ok, amount = _resolve_ref(pre, str(e.value))
                 if not ok:
                     return False
-            if not _exact_4dp(amount):
+            amount_units = _four_decimal_units(amount)
+            if amount_units is None:
                 return False
             loc = _ref_location(e.ref, write=True)
-            totals[loc] = totals.get(loc, 0.0) + abs(float(amount))
+            totals[loc] = totals.get(loc, 0) + abs(amount_units)
     for loc, ref in target_ref.items():
         try:
             cur = _field_now(pre, ref)
         except (KeyError, ValueError):
             return False
-        if cur is not None and not _exact_4dp(cur):
-            return False
-        if abs(float(cur or 0.0)) + totals.get(loc, 0.0) >= 1e8:
+        current_units = 0 if cur is None else _four_decimal_units(cur)
+        if current_units is None or abs(current_units) + totals[loc] >= _ACCUMULATION_LIMIT * 10_000:
             return False
     return True
 
@@ -825,25 +830,22 @@ def propagate(
         # kept for backward compatibility; the conflict is reported (see `_order_dependent_refs`;
         # `orderVerified: false` marks a field the check could not finish and does not vouch for). The effects of one firing are an ordered sequence chosen by
         # the rule's author (e.g. "reset to 0, then add 1") and are never a conflict on their own.
-        writes_by_ref: dict[str, dict[tuple[str, str], list[tuple[str, Any]]]] = {}
-        for rule, rel, bound_effs in hop_effects:
-            for eff in bound_effs:
-                ref_key = _ref_location(eff.ref, write=True)
-                writes_by_ref.setdefault(ref_key, {}).setdefault((rule.id, rel.id), []).append((eff.op, eff.value))
-
         # Apply synchronously per hop so hop number strictly equals causal depth!
         # Orders can only matter when some firings share a field; only then keep the state
         # before the hop to check them.
         pre_hop = cur.clone() if _firings_interact(hop_effects) else None
         any_state_change = False
-        written: dict[str, dict[tuple[str, str], Any]] = {}
+        written: dict[str, list[dict[str, Any]]] = {}
         for rule, rel, bound_effs in hop_effects:
             before_sig = cur.canonical_signature()
             for eff in bound_effs:
                 eff.apply(cur)
-            for eff in bound_effs:
-                ref_key = _ref_location(eff.ref, write=True)
-                written.setdefault(ref_key, {})[(rule.id, rel.id)] = _resolve_ref(cur, ref_key)[1]   # the slot written
+                if pre_hop is not None:
+                    ref_key = _ref_location(eff.ref, write=True)
+                    written.setdefault(ref_key, []).append({
+                        "ruleId": rule.id, "relationId": rel.id, "op": eff.op, "value": eff.value,
+                        "wrote": _resolve_ref(cur, ref_key)[1],
+                    })
             after_sig = cur.canonical_signature()
             fired_pairs.add((rule.id, rel.id))
             changed = (after_sig != before_sig)
@@ -865,16 +867,10 @@ def propagate(
             labels = [f"{rule.id}@{rel.id}" for rule, rel, _ in hop_effects]
             order_dependent, unverified = _order_dependent_refs(pre_hop, hop_effects, cur)
             for ref_key, involved in sorted(order_dependent.items()):
-                firings = writes_by_ref.get(ref_key, {})
-                left = written.get(ref_key, {})
                 write_conflicts.append({
                     "hop": hop,
                     "ref": ref_key,
-                    "writers": [
-                        {"ruleId": rid, "relationId": relid, "op": op, "value": val, "wrote": left.get((rid, relid))}
-                        for (rid, relid), seq in firings.items()
-                        for op, val in seq
-                    ],
+                    "writers": written.get(ref_key, []),
                     "orderSensitiveFirings": [labels[i] for i in sorted(involved)],
                     "orderVerified": ref_key not in unverified,
                     "resolution": "applied_in_sorted_rule_then_relation_order_last_write_wins",
@@ -1355,7 +1351,11 @@ def counterfactual(
     horizon: int = 1,
     include_idle_branch: bool = True,
 ) -> dict[str, Any]:
-    """Operator 5: Single-point counterfactual comparing baseline vs intervened WorldState."""
+    """Compare the baseline and the intervened world.
+
+    The top-level order flag covers both simulations and the goal comparison.
+    The flag inside goalDelta applies to reachability only.
+    """
     base_sim = simulate(
         initial_state,
         actions,
@@ -1392,8 +1392,7 @@ def counterfactual(
         pb, pa = _reach(initial_state), _reach(alt_state)
         # Reachability that rests on a rule-order conflict (every plan found passes one, or no
         # plan was found where the search met one) may differ under another rule order.
-        order_dependent = any(r["reachabilityStatus"] in ("pending_rule_order", "undetermined_rule_order")
-                              for r in (pb, pa))
+        order_dependent = pb["dependsOnRuleOrder"] or pa["dependsOnRuleOrder"]
         determined = ("undetermined_truncated" not in (pb["reachabilityStatus"], pa["reachabilityStatus"])
                       and not order_dependent)
         goal_delta = {
@@ -1417,6 +1416,9 @@ def counterfactual(
         "stateDiffs": state_diffs,
         "changedOutcome": (len(state_diffs) > 0 or b0["violatedConstraints"] != a0["violatedConstraints"]
                            or bool(goal_delta and goal_delta["flipsReachability"])),
+        "dependsOnRuleOrder": bool(base_sim["propagationWriteConflictCount"]
+                                   or alt_sim["propagationWriteConflictCount"]
+                                   or (goal_delta and goal_delta["dependsOnRuleOrder"])),
         "goalDelta": goal_delta,
     }
 
@@ -1762,17 +1764,9 @@ def _path_sort_key(path: list[Any]) -> tuple[tuple[int, str], ...]:
     return tuple((0, "") if a is None else (1, str(a)) for a in path)
 
 
-def _conflict_marks(conflicts: list[dict[str, Any]], step: int) -> tuple[str, ...]:
-    """Write conflicts of one step as sortable marks "<step>:<field>"."""
-    return tuple(sorted({f"{step}:{c['ref']}" for c in conflicts}))
-
-
-def _marks_as_records(marks: tuple[str, ...] | list[str]) -> list[dict[str, Any]]:
-    out = []
-    for m in marks:
-        step, ref = m.split(":", 1)
-        out.append({"step": int(step), "ref": ref})
-    return sorted(out, key=lambda r: (r["step"], r["ref"]))
+def _step_write_conflicts(conflicts: list[dict[str, Any]], step: int) -> tuple[dict[str, Any], ...]:
+    """Keep each hop's diagnostics with the step where it happened."""
+    return tuple({"step": step, **conflict} for conflict in conflicts)
 
 
 def plan(
@@ -1818,6 +1812,7 @@ def plan(
     `reachabilityStatus` adds "pending_rule_order" (plans exist, each with a conflict on its
     path) and "undetermined_rule_order" (no plan, but the search met conflicts, so another rule
     order might allow one). `writeConflictSteps` counts the conflicted steps the search applied.
+    `dependsOnRuleOrder` also records observed conflicts when the search ran out of budget.
 
     `idle` says when a step may pass with nobody acting (time moves and the rules react):
     "never" (default), "when_stuck" (only when no action is legal, as `simulate` does) or
@@ -1851,6 +1846,7 @@ def plan(
             "provenReachable": False,
             # a start that breaks an invariant only under the rule order used decides nothing
             "reachabilityStatus": "undetermined_rule_order" if init_prop["writeConflicts"] else "unreachable",
+            "dependsOnRuleOrder": bool(init_prop["writeConflicts"]),
             "writeConflictSteps": 0,
             "alreadySatisfied": False,
             "planCount": 0,
@@ -1868,21 +1864,21 @@ def plan(
                 f"The start state already violates path invariant(s) {init_inv_violated}; every path starts in violation, so nothing is reachable"
             ],
         }
-    init_marks = _conflict_marks(init_prop["writeConflicts"], 0)
+    init_conflicts = _step_write_conflicts(init_prop["writeConflicts"], 0)
     if goal.is_satisfied(init_prop["finalState"]) and (not require_hard_constraints or init_chk["hardConstraintsOk"]):
         init_plan = {
             "actionPath": [],
             "actionLabels": [],
             "totalCost": 0.0,
             "finalState": init_prop["finalState"],
-            "hardConstraintsProvenOk": init_chk["hardConstraintsOk"] and not init_pending and not init_marks,
-            "hardConstraintStatus": ("unknown_pending_facts" if init_marks and init_chk["hardConstraintsOk"]
+            "hardConstraintsProvenOk": init_chk["hardConstraintsOk"] and not init_pending and not init_conflicts,
+            "hardConstraintStatus": ("unknown_rule_order" if init_conflicts and init_chk["hardConstraintsProvenOk"]
                                      else init_chk["hardConstraintStatus"]),
             "pendingHardPredicates": list(init_pending),
-            "writeConflicts": _marks_as_records(init_marks),
-            "pendingReasons": ["unresolved_write_conflict"] if init_marks else [],
+            "writeConflicts": list(init_conflicts),
+            "pendingReasons": ["unresolved_write_conflict"] if init_conflicts else [],
         }
-        if not (strict and (init_pending or init_marks)):
+        if not (strict and (init_pending or init_conflicts)):
             return {
                 "goalId": goal.id,
                 "initialOverwrites": init_prop["overwrittenRecordedValues"],
@@ -1891,7 +1887,8 @@ def plan(
                 "reachable": True,
                 "provenReachable": init_plan["hardConstraintsProvenOk"],
                 "reachabilityStatus": ("proven" if init_plan["hardConstraintsProvenOk"]
-                                       else "pending_rule_order" if init_marks else "pending_facts"),
+                                       else "pending_rule_order" if init_conflicts else "pending_facts"),
+                "dependsOnRuleOrder": bool(init_conflicts),
                 "writeConflictSteps": 0,
                 "alreadySatisfied": True,
                 "plans": [init_plan],
@@ -1904,8 +1901,7 @@ def plan(
                 "leverageGap": [],
                 "uncomputableOrBlockedReasons": [],
             }
-        # Strict mode: the goal already holds but hard facts are missing. Record the empty
-        # plan as pending and keep searching for a plan that proves them.
+        # The goal already holds. Keep the empty plan pending and look for a proven plan.
         initial_pending_plan: dict[str, Any] | None = init_plan
     else:
         initial_pending_plan = None
@@ -1913,8 +1909,9 @@ def plan(
     # The search starts from step 0 (`settle_initial`), the state the goal and constraints
     # were just checked on and the state `simulate` starts from.
     start_state = init_prop["finalState"]
-    queue: deque[tuple[WorldState, list[str], list[str], set[str], float, tuple[str, ...], tuple[str, ...]]] = deque([
-        (start_state.clone(), [], [], set(), 0.0, init_path_pending, init_marks)
+    queue: deque[tuple[WorldState, list[str | None], list[str], set[str], float, tuple[str, ...],
+                       tuple[dict[str, Any], ...]]] = deque([
+        (start_state.clone(), [], [], set(), 0.0, init_path_pending, init_conflicts)
     ])
 
     def _memo_key(sig: str, used_ids: set[str], path_pending: tuple[str, ...],
@@ -1927,7 +1924,7 @@ def plan(
         return (sig, frozenset(used_ids), frozenset(path_pending), conflicted)
 
     best_cost_seen: dict[tuple[Any, ...], float] = {
-        _memo_key(start_state.canonical_signature(), set(), init_path_pending, bool(init_marks)): 0.0
+        _memo_key(start_state.canonical_signature(), set(), init_path_pending, bool(init_conflicts)): 0.0
     }
     found_plans: list[dict[str, Any]] = []
     pending_plans: list[dict[str, Any]] = [initial_pending_plan] if initial_pending_plan else []
@@ -1940,7 +1937,7 @@ def plan(
 
     while queue:
         _checkpoint()
-        cur_state, path_ids, path_labels, used, cost, path_pending, path_marks = queue.popleft()
+        cur_state, path_ids, path_labels, used, cost, path_pending, path_conflicts = queue.popleft()
         if len(path_ids) >= max_depth:
             continue
 
@@ -1956,10 +1953,11 @@ def plan(
             step_res = _apply_step(cur_state, act, prop_rules, constraints)
             nxt = step_res["state"]
             chk = step_res["constraintCheck"]
-            step_conflicts = step_res["propagation"].get("writeConflicts") or []
+            step_conflicts = step_res["propagation"]["writeConflicts"]
+            new_conflicts = path_conflicts
             if step_conflicts:
                 conflict_steps += 1
-            new_marks = tuple(sorted(set(path_marks) | set(_conflict_marks(step_conflicts, len(path_ids) + 1))))
+                new_conflicts += _step_write_conflicts(step_conflicts, len(path_ids) + 1)
             new_path = path_ids + [act.id if act is not None else None]
             new_labels = path_labels + [act.label if act is not None else "<idle>"]
             new_cost = round(cost + (act.cost if act is not None else 0.0), 4)
@@ -1979,17 +1977,18 @@ def plan(
                         "actionLabels": new_labels,
                         "totalCost": new_cost,
                         "hardConstraintsOk": chk["hardConstraintsOk"],
-                        "hardConstraintsProvenOk": chk["hardConstraintsOk"] and not plan_pending and not new_marks,
+                        "hardConstraintsProvenOk": chk["hardConstraintsOk"] and not plan_pending and not new_conflicts,
                         "hardConstraintStatus": (
                             "violated" if not chk["hardConstraintsOk"]
-                            else ("unknown_pending_facts" if plan_pending or new_marks else "proven_satisfied")
+                            else "unknown_pending_facts" if plan_pending
+                            else "unknown_rule_order" if new_conflicts else "proven_satisfied"
                         ),
                         "pendingHardPredicates": list(plan_pending),
-                        "writeConflicts": _marks_as_records(new_marks),
-                        "pendingReasons": ["unresolved_write_conflict"] if new_marks else [],
+                        "writeConflicts": list(new_conflicts),
+                        "pendingReasons": ["unresolved_write_conflict"] if new_conflicts else [],
                         "finalState": nxt,
                     }
-                    if strict and (plan_pending or new_marks):
+                    if strict and (plan_pending or new_conflicts):
                         # Keep searching past an unproven goal state: a later action may
                         # establish the missing facts and yield a proven plan.
                         pending_plans.append(plan_rec)
@@ -2005,7 +2004,7 @@ def plan(
             if act is not None and not act.repeatable:
                 new_used.add(act.id)
             if memoize:
-                memo_key = _memo_key(nxt.canonical_signature(), new_used, new_path_pending, bool(new_marks))
+                memo_key = _memo_key(nxt.canonical_signature(), new_used, new_path_pending, bool(new_conflicts))
                 prev_cost = best_cost_seen.get(memo_key)
                 if prev_cost is not None and new_cost >= prev_cost:
                     memo_hits += 1
@@ -2019,11 +2018,12 @@ def plan(
                     truncated = True
                     continue
             expanded += 1
-            queue.append((nxt, new_path, new_labels, new_used, new_cost, new_path_pending, new_marks))
+            queue.append((nxt, new_path, new_labels, new_used, new_cost, new_path_pending, new_conflicts))
 
     found_plans.sort(key=lambda p: (len(p["actionPath"]), p["totalCost"], _path_sort_key(p["actionPath"])))
     pending_plans.sort(key=lambda p: (len(p["actionPath"]), p["totalCost"], _path_sort_key(p["actionPath"])))
-    order_dependent_search = bool(conflict_steps or init_marks)
+    order_dependent_search = bool(conflict_steps or init_conflicts)
+    has_conflict_free_plan = any(not p["writeConflicts"] for p in found_plans)
     reasons: list[str] = []
     reason_codes: list[str] = []
     structural_gap: dict[str, Any] | None = None
@@ -2089,14 +2089,17 @@ def plan(
                 )
         if order_dependent_search:
             reason_codes.append("rule_order_dependent")
-            reasons.append(f"搜索经过 {conflict_steps} 个规则写入冲突的步骤（起点冲突 {len(init_marks)} 处），"
-                           "换一种规则编号顺序可能有方案：不能断定不可达")
-        if pending_plans:
-            reason_codes.append("hard_constraint_pending_facts")
-            pend_preds = sorted({p_desc for pp in pending_plans for p_desc in pp["pendingHardPredicates"]})
             reasons.append(
-                f"{len(pending_plans)} path(s) reach the goal, but hard-constraint facts are missing {pend_preds}; "
-                "with require_proven_hard_constraints=True they do not count as reachable"
+                f"The search found rule write conflicts in {conflict_steps} step(s), plus {len(init_conflicts)} at the start. "
+                "A different rule order may allow a plan."
+            )
+        plans_missing_facts = [p for p in pending_plans if p["pendingHardPredicates"]]
+        if plans_missing_facts:
+            reason_codes.append("hard_constraint_pending_facts")
+            pend_preds = sorted({pred for p in plans_missing_facts for pred in p["pendingHardPredicates"]})
+            reasons.append(
+                f"{len(plans_missing_facts)} path(s) reach the goal with missing hard-constraint facts {pend_preds}. "
+                "They do not count as reachable with require_proven_hard_constraints=True."
             )
         if hard_constraint_rejections:
             reason_codes.append("hard_constraint_conflict")
@@ -2119,9 +2122,10 @@ def plan(
             ("undetermined_truncated" if truncated
              else "undetermined_rule_order" if order_dependent_search else "unreachable") if not found_plans
             else "proven" if any(p["hardConstraintsProvenOk"] for p in found_plans)
-            else "pending_facts" if any(not p["writeConflicts"] for p in found_plans)
+            else "pending_facts" if has_conflict_free_plan
             else "pending_rule_order"
         ),
+        "dependsOnRuleOrder": not has_conflict_free_plan if found_plans else order_dependent_search,
         "alreadySatisfied": False,
         "planCount": len(found_plans),
         "plans": found_plans,

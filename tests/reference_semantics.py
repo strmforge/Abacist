@@ -33,9 +33,11 @@ prefix, no hard constraint of scope "final" is false there, and no hard constrai
 Concurrent reachability within `ticks`: in each tick every actor takes at most one legal action,
 at least one acts, and no two chosen actions interfere: one writes a field the other reads (a
 precondition's field, a *_ref predicate's or effect's source), or both write a field with write
-sequences that are not the same JSON values, unless both only add 4-decimal amounts to a field
-whose current value is a 4-decimal number (then any order gives the same sum). Chosen actions
-apply in (actor, id) order, then all rules.
+sequences that are not the same JSON values. Two add-only sequences may share a numeric
+field when the operands and starting value have at most four decimal places and the sum of
+their absolute magnitudes is below 100 million. An unset field starts at zero. A relation's
+`active` converts each addition back to a boolean and does not qualify. Chosen actions apply
+in (actor, id) order, then all rules.
 
 Verdict of one run (a hypothesis world and an action path), three-valued: "excluded" when a hard
 path constraint is false in a state strictly before the first state whose values depend on rule
@@ -52,6 +54,7 @@ world is kept by each outcome some matched run of it reads at its end.
 from __future__ import annotations
 
 import itertools
+from decimal import Decimal
 from typing import Any
 
 from abacist.core import Constraint, WorldState, _bind_effect, _bind_predicate
@@ -460,21 +463,23 @@ def _writes_of(action: Any) -> dict[Field, list[tuple[str, Any]]]:
     return out
 
 
-def _four_decimals(x: Any) -> bool:
-    try:
-        f = float(x)
-    except (TypeError, ValueError):
-        return False
-    return abs(f) < 1e8 and round(f, 4) == f
-
-
 def interfere(a: Any, b: Any, state: WorldState) -> bool:
     wa, wb = _writes_of(a), _writes_of(b)
+    magnitude_limit = 100_000_000
     for loc in set(wa) & set(wb):
         seq_a, seq_b = wa[loc], wb[loc]
         if all(op == "add" for op, _ in seq_a + seq_b):
-            ok, cur = read(state, loc)
-            if not (all(_four_decimals(v) for _, v in seq_a + seq_b) and (not ok or cur is None or _four_decimals(cur))):
+            if loc[0] == "rel" and loc[2] == "active":
+                return True
+            _, current = read(state, loc)
+            operands = [0 if current is None else current] + [v for _, v in seq_a + seq_b]
+            try:
+                numbers = [Decimal(str(float(v))) for v in operands]
+            except (TypeError, ValueError, OverflowError):
+                return True
+            if any(not n.is_finite() or abs(n) >= magnitude_limit or n != round(n, 4) for n in numbers):
+                return True
+            if sum(abs(n) for n in numbers) >= magnitude_limit:
                 return True
         elif not (len(seq_a) == len(seq_b) and all(x[0] == y[0] and same(x[1], y[1]) for x, y in zip(seq_a, seq_b))):
             return True

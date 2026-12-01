@@ -31,11 +31,10 @@ from .core import (
     _canonical_json_default,
     _checkpoint,
     _accumulation_commutes,
-    _conflict_marks,
     _json_number_form,
-    _marks_as_records,
     _path_invariant_status,
     _ref_location,
+    _step_write_conflicts,
     check,
     enumerate_actions,
     propagate,
@@ -196,6 +195,7 @@ def simulate_concurrent(
     rejected_total: dict[str, int] = {}
     joint_truncated = False
     memo_hits = 0
+    write_conflict_count = len(settled["writeConflicts"])
     for depth in range(1, horizon + 1):
         offers: list[list[tuple[tuple[Any, ...], dict[str, Any]]]] = []
         for node in frontier:
@@ -211,6 +211,7 @@ def simulate_concurrent(
             node_offers = []
             for chosen in choices:
                 nxt, prop, chk = _apply_joint(node["state"], chosen, prop_rules, constraints, max_hops)
+                write_conflict_count += len(prop["writeConflicts"])
                 inv_bad, inv_unknown = _path_invariant_status(chk, constraints)
                 first = node["firstViolation"]
                 if first is None and inv_bad:
@@ -271,6 +272,7 @@ def simulate_concurrent(
         "branchCount": len(branches),
         "branches": branches,
         "truncatedBranches": truncated,
+        "propagationWriteConflictCount": write_conflict_count,
         "rejectedJointStepsByReason": dict(sorted(rejected_total.items())),
         "jointStepEnumerationTruncated": joint_truncated,
         "memoizeStates": bool(memoize_states),
@@ -310,24 +312,26 @@ def plan_concurrent(
     init_bad, init_unknown = _path_invariant_status(init_chk, constraints)
     base = {"goalId": goal.id, "goalLabel": goal.label, "initialOverwrites": init_prop["overwrittenRecordedValues"],
             "initialWriteConflicts": init_prop["writeConflicts"]}
-    init_marks = _conflict_marks(init_prop["writeConflicts"], 0)
+    init_conflicts = _step_write_conflicts(init_prop["writeConflicts"], 0)
     if require_hard_constraints and init_bad:
         return {**base, "reachable": False, "plans": [], "minTicks": None, "statesExpanded": 0, "truncated": False,
                 "provenReachable": False, "writeConflictSteps": 0,
-                "reachabilityStatus": "undetermined_rule_order" if init_marks else "unreachable",
+                "reachabilityStatus": "undetermined_rule_order" if init_conflicts else "unreachable",
+                "dependsOnRuleOrder": bool(init_conflicts),
                 "failureReasonCodes": ["hard_constraint_conflict"]}
     if goal.is_satisfied(init_prop["finalState"]) and (not require_hard_constraints or init_chk["hardConstraintsOk"]):
         pend = sorted(init_chk["unknownHardPredicates"])
-        proven = not pend and not init_marks
+        proven = not pend and not init_conflicts
         return {**base, "reachable": True, "minTicks": 0, "statesExpanded": 0, "truncated": False,
                 "provenReachable": proven, "writeConflictSteps": 0,
-                "reachabilityStatus": "proven" if proven else "pending_rule_order" if init_marks else "pending_facts",
+                "reachabilityStatus": "proven" if proven else "pending_rule_order" if init_conflicts else "pending_facts",
+                "dependsOnRuleOrder": bool(init_conflicts),
                 "plans": [{"jointPath": [], "totalCost": 0.0, "pendingHardPredicates": pend,
-                           "hardConstraintsProvenOk": proven, "writeConflicts": _marks_as_records(init_marks),
+                           "hardConstraintsProvenOk": proven, "writeConflicts": list(init_conflicts),
                            "finalState": init_prop["finalState"]}],
                 "failureReasonCodes": []}
     # Start from step 0 (`settle_initial`), the state just checked, as `plan` and the simulators do.
-    queue = deque([(init_prop["finalState"].clone(), [], set(), 0.0, tuple(sorted(init_unknown)), init_marks)])
+    queue = deque([(init_prop["finalState"].clone(), [], set(), 0.0, tuple(sorted(init_unknown)), init_conflicts)])
     conflict_steps = 0
     seen: dict[tuple[Any, ...], float] = {}
     plans: list[dict[str, Any]] = []
@@ -337,7 +341,7 @@ def plan_concurrent(
     rejections: set[str] = set()
     while queue:
         _checkpoint()
-        st, path, used, cost, pending, marks = queue.popleft()
+        st, path, used, cost, pending, path_conflicts = queue.popleft()
         if len(path) >= max_ticks or (min_ticks is not None and len(path) >= min_ticks):
             continue
         js = enumerate_joint_steps(st, actions, constraints, used_non_repeatable=used, allow_idle=allow_idle)
@@ -346,9 +350,11 @@ def plan_concurrent(
             choices.append(())
         for chosen in choices:
             nxt, prop, chk = _apply_joint(st, chosen, prop_rules, constraints, max_hops)
-            if prop["writeConflicts"]:
+            step_conflicts = prop["writeConflicts"]
+            new_conflicts = path_conflicts
+            if step_conflicts:
                 conflict_steps += 1
-            new_marks = tuple(sorted(set(marks) | set(_conflict_marks(prop["writeConflicts"], len(path) + 1))))
+                new_conflicts += _step_write_conflicts(step_conflicts, len(path) + 1)
             inv_bad, inv_unknown = _path_invariant_status(chk, constraints)
             new_path = path + [{a.actor: a.id for a in sorted(chosen, key=lambda a: a.actor)}]
             if require_hard_constraints and inv_bad:
@@ -359,12 +365,12 @@ def plan_concurrent(
             if goal.is_satisfied(nxt) and (not require_hard_constraints or chk["hardConstraintsOk"]):
                 pend = sorted(set(new_pending) | set(chk["unknownHardPredicates"]))
                 plans.append({"jointPath": new_path, "totalCost": new_cost, "pendingHardPredicates": pend,
-                              "hardConstraintsProvenOk": chk["hardConstraintsOk"] and not pend and not new_marks,
-                              "writeConflicts": _marks_as_records(new_marks), "finalState": nxt})
+                              "hardConstraintsProvenOk": chk["hardConstraintsOk"] and not pend and not new_conflicts,
+                              "writeConflicts": list(new_conflicts), "finalState": nxt})
                 min_ticks = len(new_path) if min_ticks is None else min(min_ticks, len(new_path))
                 continue
             new_used = used | {a.id for a in chosen if not a.repeatable}
-            key = (nxt.canonical_signature(), frozenset(new_used), new_pending, bool(new_marks))
+            key = (nxt.canonical_signature(), frozenset(new_used), new_pending, bool(new_conflicts))
             if key in seen and seen[key] <= new_cost:
                 continue
             if expanded >= max_states:
@@ -372,12 +378,14 @@ def plan_concurrent(
                 continue
             seen[key] = new_cost
             expanded += 1
-            queue.append((nxt, new_path, new_used, new_cost, new_pending, new_marks))
+            queue.append((nxt, new_path, new_used, new_cost, new_pending, new_conflicts))
     plans.sort(key=lambda p: (len(p["jointPath"]), p["totalCost"], json.dumps(p["jointPath"], sort_keys=True)))
     codes = []
-    order_dependent = bool(conflict_steps or init_marks)
+    order_dependent_search = bool(conflict_steps or init_conflicts)
+    has_conflict_free_plan = any(not p["writeConflicts"] for p in plans)
+    proven_reachable = any(p["hardConstraintsProvenOk"] for p in plans)
     if not plans:
-        if order_dependent:
+        if order_dependent_search:
             codes.append("rule_order_dependent")
         if rejections:
             codes.append("hard_constraint_conflict")
@@ -386,13 +394,14 @@ def plan_concurrent(
         if not codes:
             codes.append("no_legal_combination_within_ticks")
     status = (("undetermined_truncated" if truncated
-               else "undetermined_rule_order" if order_dependent else "unreachable") if not plans
-              else "proven" if any(p["hardConstraintsProvenOk"] for p in plans)
-              else "pending_facts" if any(not p["writeConflicts"] for p in plans)
+               else "undetermined_rule_order" if order_dependent_search else "unreachable") if not plans
+              else "proven" if proven_reachable
+              else "pending_facts" if has_conflict_free_plan
               else "pending_rule_order")
     return {**base, "reachable": bool(plans), "minTicks": min_ticks, "plans": plans,
             "reachabilityStatus": status, "writeConflictSteps": conflict_steps,
-            "provenReachable": any(p["hardConstraintsProvenOk"] for p in plans),
+            "dependsOnRuleOrder": not has_conflict_free_plan if plans else order_dependent_search,
+            "provenReachable": proven_reachable,
             "statesExpanded": expanded, "truncated": truncated, "failureReasonCodes": codes}
 
 

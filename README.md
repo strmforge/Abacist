@@ -92,13 +92,21 @@ to check within the budget, its fields are still reported, with `"orderVerified"
 Values are compared as JSON values: `true` and `1` differ, `2` and `2.0` do not. A rule that
 reads a field it wrote itself in an earlier effect reads its own value, which is no conflict.
 
-Every answer carries `dependsOnRuleOrder`. When it is true, the answer is the one for the rule
-order used, and under another order it may differ: `ask_reachable` shows such a plan only if
-no plan avoids the conflicts (listed under `planWriteConflicts`), and the answer always matches
-the plan shown; with no plan, the search met conflicts, so a plan might exist under another
-order. `ask_without`, `ask_what_if`, `simulate` and `check_constraints` set it the same way
-(for `simulate`, `branchesWithWriteConflicts` counts the branches). A caller that needs an
-answer independent of rule ids refuses one with `dependsOnRuleOrder: true` and fixes the rules.
+Every answer carries `dependsOnRuleOrder`. When it is true, the reported result may differ
+under another rule order. `ask_reachable` prefers a plan without conflicts and lists any
+conflicts on the plan shown under `planWriteConflicts`, with the step, hop, actual writes
+and `orderVerified`. If no plan was found, the flag still records conflicts encountered
+before the search stopped, including when it ran out of budget. In strict mode a plan
+with conflicts alone can still be evaluated under the current order, but it cannot prove
+reachability. Missing hard-constraint facts are reported separately.
+In Python's `plan()`, a plan with write conflicts and otherwise proven hard constraints
+has `hardConstraintStatus` set to `unknown_rule_order`.
+
+In `simulate`, `branchesWithWriteConflicts` counts returned branches with a conflict at
+step 0 or later. The flag also covers conflicts found before a branch was merged or dropped.
+In Python's `counterfactual()`, the top-level flag covers both simulations and the goal
+comparison. The flag inside `goalDelta` applies to reachability only. An Agent that needs a
+result independent of rule ids can use the flag to decide when to inspect the rules.
 
 Facts that rules read and that can affect the plan, the goal or a hard constraint count
 toward the basis whether or not the rule fired, and a recorded fact counts even when some

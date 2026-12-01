@@ -455,7 +455,7 @@ def reachable(
     out: dict[str, Any] = {
         "goal": {"id": g.id, "label": g.label, "when": [p.describe() for p in g.conditions]},
         "answer": ANSWER.get(status, status),
-        "dependsOnRuleOrder": status == "undetermined_rule_order" or bool(res.get("initialWriteConflicts")),
+        "dependsOnRuleOrder": res["dependsOnRuleOrder"],
         "search": {"maxDepth": max_depth, "statesExpanded": res.get("statesExpanded", 0),
                    "truncated": bool(res.get("truncated")), "withoutActors": sorted(set(without_actors))},
     }
@@ -511,8 +511,8 @@ def reachable(
         out["contested"] = contested
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
-        if status == "undetermined_rule_order" and res.get("writeConflictSteps"):
-            out["notes"].append(_SEARCH_CONFLICT_NOTE)
+    if not plans and res.get("writeConflictSteps"):
+        out.setdefault("notes", []).append(_SEARCH_CONFLICT_NOTE)
     start = _start_findings(res.get("initialOverwrites"), res.get("initialWriteConflicts"))
     out.update(start)
     for key in start:
@@ -612,9 +612,9 @@ def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
         b, a = reachable(before_w, g, **kw), reachable(after_w, g, **kw)
         rows.append({
             "goal": b["goal"],
-            "before": {k: b.get(k) for k in ("answer", "basis", "dependsOnRuleOrder")}
+            "before": {k: b.get(k) for k in ("answer", "basis", "dependsOnRuleOrder", "planWriteConflicts")}
             | {"cost": (b.get("plan") or {}).get("cost")},
-            "after": {k: a.get(k) for k in ("answer", "basis", "dependsOnRuleOrder")}
+            "after": {k: a.get(k) for k in ("answer", "basis", "dependsOnRuleOrder", "planWriteConflicts")}
             | {"cost": (a.get("plan") or {}).get("cost"), "plan": a.get("plan")},
             "dependsOnRuleOrder": bool(b["dependsOnRuleOrder"] or a["dependsOnRuleOrder"]),
             "changed": (b["answer"], (b.get("plan") or {}).get("cost")) != (a["answer"], (a.get("plan") or {}).get("cost")),
@@ -668,17 +668,13 @@ def simulate_summary(
             if v == "true" and example is None:
                 example = path_of(b)
         per_goal.append({"goal": g.id, "label": g.label, "branches": counts, "examplePath": example})
-    if concurrent:
-        conflicted = sum(1 for b in sim["branches"] if any(st.get("writeConflicts") for st in b["steps"]))
-        order_dependent = bool(conflicted or sim.get("initialWriteConflicts"))
-    else:
-        # merged branches are gone from the list, so use the count of every conflict met
-        conflicted = sum(1 for b in sim["branches"] if any(st.get("writeConflicts") for st in b["steps"]))
-        order_dependent = bool(sim.get("propagationWriteConflictCount") or sim.get("initialWriteConflicts"))
+    # Every returned branch includes step 0. The flag also covers branches later merged or dropped.
+    conflicted = (sim["branchCount"] if sim["initialWriteConflicts"] else
+                  sum(1 for b in sim["branches"] if any(st.get("writeConflicts") for st in b["steps"])))
     return {
         "horizon": horizon,
         "concurrent": concurrent,
-        "dependsOnRuleOrder": order_dependent,
+        "dependsOnRuleOrder": bool(sim["propagationWriteConflictCount"]),
         "branchesWithWriteConflicts": conflicted,
         "withoutActors": sorted(set(without_actors)),
         "branchCount": sim["branchCount"],

@@ -411,6 +411,34 @@ class TestReportedCases(unittest.TestCase):
                              ref.reachable_concurrent(w, goal, acts, [], [], 1))
         self.assertEqual(results[0], results[1])
 
+    def test_concurrent_additions_respect_storage_and_the_total_bound(self):
+        boolean = self._world(a_done=False, b_done=False)
+        boolean.relations["ab"].active = False
+        for w, target, amounts in (
+            (boolean, "rel.ab.active", (-1, 1)),
+            (self._world(total=60_000_000), "total", (25_000_000, 25_000_000)),
+            (self._world(total=8_696_507.8756), "total", (88_037_790.7771, 3_265_701.3473)),
+        ):
+            acts = [Action(a, a, a, effects=[E(target, "add", amount), E(f"{a}_done", "set", True)])
+                    for a, amount in zip("ab", amounts)]
+            g = Goal("g", "g", [P("a_done", "eq", True), P("b_done", "eq", True)])
+            with self.subTest(target=target):
+                self.assertIsNone(ref.reachable_concurrent(w, g, acts, [], [], 1))
+                self.assertFalse(plan_concurrent(w, g, acts, [], [], max_ticks=1)["reachable"])
+
+    def test_concurrent_plan_keeps_conflict_details_at_each_step(self):
+        w = self._world()
+        rules = [self._rule(i, "start", i, "set") for i in (1, 2)]
+        rules += [PropagationRule(f"r{i}", f"r{i}", "feeds", effects=[E("noise", "set", i)]) for i in (3, 4)]
+        ship = Action("ship", "ship", "op", effects=[E("done", "set", True)])
+        goal = Goal("g", "g", [P("done", "eq", True)])
+        result = plan_concurrent(w, goal, [ship], rules, [], max_ticks=1)
+        self.assertFalse(result["provenReachable"])
+        self.assertTrue(result["dependsOnRuleOrder"])
+        conflicts = result["plans"][0]["writeConflicts"]
+        self.assertEqual([(c["step"], c["hop"], c["ref"]) for c in conflicts], [(0, 1, "start"), (1, 1, "noise")])
+        self.assertEqual([[writer["wrote"] for writer in c["writers"]] for c in conflicts], [[1, 2], [3, 4]])
+
     def test_waiting_and_a_free_action_tie_without_error(self):
         react = PropagationRule("opens", "opens", "feeds", source_conditions=[P("clock.tick", "eq", 1),
                                                                              P("enabled", "eq", True)],
@@ -470,6 +498,20 @@ class TestReportedCases(unittest.TestCase):
         rules = [self._rule(1, "out", 2, "set"), self._rule(2, "out", 2.0, "set")]
         self.assertEqual(settle_initial(w, rules)["writeConflicts"], [])
 
+    def test_large_numbers_compare_exactly_without_coercing_unequal_integers(self):
+        n = 2 ** 53
+        w = self._world()
+        for left, right, same in ((n, float(n), True), (n + 1, float(n), False)):
+            with self.subTest(left=left, right=right):
+                rules = [self._rule(1, "out", left, "set"), self._rule(2, "out", right, "set")]
+                self.assertEqual(bool(settle_initial(w, rules)["writeConflicts"]), not same)
+                self.assertEqual(bool(ref.settle(w, rules)[1]), not same)
+                acts = [Action(a, a, a, effects=[E("out", "set", v), E(f"{a}_done", "set", True)])
+                        for a, v in zip("ab", (left, right))]
+                g = Goal("g", "g", [P("a_done", "eq", True), P("b_done", "eq", True)])
+                self.assertEqual(plan_concurrent(w, g, acts, [], [], max_ticks=1)["reachable"], same)
+                self.assertEqual(ref.reachable_concurrent(w, g, acts, [], [], 1), 1 if same else None)
+
     def test_an_unfinished_check_is_reported_not_assumed_safe(self):
         hub = {f"s{i:02d}": Relation(f"s{i:02d}", f"n{i:02d}", "hub", "feeds") for i in range(16)}
         w = WorldState(entities={k: Entity(k, "n") for k in [f"n{i:02d}" for i in range(16)] + ["hub"]},
@@ -505,6 +547,28 @@ class TestReportedCases(unittest.TestCase):
         self.assertTrue(cf["goalDelta"]["flipsReachability"])
         self.assertEqual(cf["goalDelta"]["baselineReachableGoalPaths"], [[None]])
 
+    def test_counterfactual_flags_the_compared_branch_even_with_a_clean_goal_path(self):
+        w = self._world(gate=False, quiet=False, out=0)
+        guards = [P("gate", "eq", True), P("quiet", "eq", False)]
+        trial = Action("a_trial", "trial", "op")
+        finish = Action("z_finish", "finish", "op", effects=[E("quiet", "set", True), E("done", "set", True)])
+        g = Goal("g", "g", [P("done", "eq", True)])
+        for last in (0, 1):
+            rules = [PropagationRule(a, a, "feeds", source_conditions=guards, effects=[E("out", "set", v)])
+                     for a, v in zip("ab", (1 - last, last))]
+            rules += [PropagationRule("reset", "reset", "feeds", effects=[E("gate", "set", False)])]
+            for goal in (None, g):
+                with self.subTest(last=last, goal=goal is not None):
+                    result = counterfactual(w, E("gate", "set", True), [trial, finish], rules, [],
+                                            goal=goal, horizon=1, include_idle_branch=False)
+                    self.assertEqual(result["changedOutcome"], bool(last))
+                    self.assertTrue(result["dependsOnRuleOrder"])
+                    if goal is not None:
+                        self.assertFalse(result["goalDelta"]["dependsOnRuleOrder"])
+                        self.assertFalse(result["goalDelta"]["flipsReachability"])
+            clean = counterfactual(w, E("gate", "set", False), [trial, finish], rules, [],
+                                   goal=g, horizon=1, include_idle_branch=False)
+            self.assertFalse(clean["dependsOnRuleOrder"])
 
 if __name__ == "__main__":
     unittest.main()

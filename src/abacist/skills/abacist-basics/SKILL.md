@@ -68,10 +68,11 @@ so with a `closed` entry and the search you did:
   ready"); such a rule may only assign values (set, set_ref, max_ref), never add. Answers list
   `startOverwrites` (a settle rule changed a recorded value) and `startWriteConflicts` (the
   result depends on which settle rule runs first): resolve those before relying on the answer.
-  `planWriteConflicts` is the same after a step of the plan; `"orderVerified": false` means the
-  rules were too many to check every order, not that they are safe. Two rules writing `true`
-  and `1` to the same field conflict: they are different values. Every answer has
-  `dependsOnRuleOrder`: when true, another rule numbering could change it, so do not rely on it.
+  `planWriteConflicts` gives the same details for conflicts after a plan step.
+  `"orderVerified": false` means the order check reached its budget. A boolean `true`
+  and a number `1` count as different values. When `dependsOnRuleOrder` is true,
+  another rule numbering could change the answer. The flag keeps conflicts already found
+  if a search without a plan runs out of budget.
 
 ## 4. Ask
 

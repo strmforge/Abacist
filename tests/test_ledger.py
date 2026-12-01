@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from abacist import (SearchCancelled, StaleRevision, Store, WorldError, build, check_now, missing_facts, reachable,
                      search_guard, simulate, simulate_concurrent, simulate_summary, what_if, without_actor)
@@ -31,6 +32,27 @@ def migration_world(worker_evidence="reported"):
          "when": [["entity.api.max_schema", "gte_ref", "entity.db.schema"],
                   ["entity.worker.max_schema", "gte_ref", "entity.db.schema"]]},
         {"kind": "goal", "id": "migrated", "when": [["entity.db.schema", "eq", 2]]},
+    ]
+
+
+def rule_order_world():
+    """Only the route through prepare can ship, and its first step has a write conflict."""
+    return [
+        {"kind": "entity", "id": "a", "type": "node"},
+        {"kind": "entity", "id": "b", "type": "node"},
+        {"kind": "relation", "id": "ab", "type": "feeds", "source": "a", "target": "b"},
+        claim("c-prepared", "var.prepared", False),
+        claim("c-permit", "var.permit", False),
+        {"kind": "action", "id": "a_marker", "actor": "helper", "pre": [["clock.tick", "eq", 0]],
+         "effects": [["var.marker", "set", True]]},
+        {"kind": "action", "id": "z_prepare", "actor": "worker", "pre": [["clock.tick", "eq", 0]],
+         "effects": [["var.prepared", "set", True]]},
+        {"kind": "action", "id": "ship", "actor": "worker", "pre": [["var.permit", "eq", True]],
+         "effects": [["var.shipped", "set", True]]},
+        *[{"kind": "rule", "id": id_, "relation_type": "feeds",
+           "source_when": [["clock.tick", "eq", 1], ["var.prepared", "eq", True]],
+           "effects": [["var.permit", "set", permit]]} for id_, permit in (("a_rule", False), ("z_rule", True))],
+        {"kind": "goal", "id": "shipped", "when": [["var.shipped", "eq", True]]},
     ]
 
 
@@ -391,10 +413,13 @@ class TestQuestions(unittest.TestCase):
         self.assertIn(overwrite, simulate_summary(built, horizon=1)["startOverwrites"])
 
     def test_a_write_conflict_at_the_start_is_reported_by_every_answer(self) -> None:
+        # The simulation must count the start conflict even when no later step has one.
         w = self._ready_world() + [
             {"kind": "rule", "id": "r_false", "relation_type": "feeds", "settle": True,
+             "source_when": [["clock.tick", "eq", 0]],
              "effects": [["rel.{rel}.checked", "set", False]]},
             {"kind": "rule", "id": "r_true", "relation_type": "feeds", "settle": True,
+             "source_when": [["clock.tick", "eq", 0]],
              "effects": [["rel.{rel}.checked", "set", True]]},
         ]
         built = build(w)
@@ -405,6 +430,10 @@ class TestQuestions(unittest.TestCase):
                           ("without", without_actor(built, "deployed", "ops", max_depth=1))):
             with self.subTest(name):
                 self.assertEqual([c["ref"] for c in res["startWriteConflicts"]], ["rel.ab.checked"])
+                self.assertTrue(res["dependsOnRuleOrder"])
+                if name in ("simulate", "concurrent"):
+                    self.assertGreater(res["branchCount"], 0)
+                    self.assertEqual(res["branchesWithWriteConflicts"], res["branchCount"])
         r = reachable(built, "deployed", max_depth=1)
         self.assertTrue(any("rule ids" in n for n in r["notes"]))
         wi = what_if(w, [{"ref": "entity.a.approved", "value": True}], ["deployed"], max_depth=1)
@@ -484,6 +513,62 @@ class TestQuestions(unittest.TestCase):
     def test_budget_cut_is_undetermined(self) -> None:
         r = reachable(build(migration_world()), "migrated", max_states=1)
         self.assertEqual(r["answer"], "undetermined")
+        self.assertFalse(r["dependsOnRuleOrder"])
+
+    def test_budget_cut_keeps_observed_order_conflicts(self) -> None:
+        entries = rule_order_world()
+        built = build(entries)
+        answer = reachable(built, "shipped", max_depth=2, max_states=1)
+        self.assertEqual(answer["answer"], "undetermined")
+        self.assertTrue(answer["search"]["truncated"])
+        self.assertEqual(answer["search"]["writeConflictSteps"], 1)
+        self.assertTrue(answer["dependsOnRuleOrder"])
+        without = without_actor(built, "shipped", "worker", max_depth=2, max_states=1)
+        self.assertTrue(without["dependsOnRuleOrder"])
+        self.assertFalse(without["withoutActor"]["dependsOnRuleOrder"])
+        changed = what_if(entries, [{"ref": "var.marker", "value": False}], ["shipped"], max_depth=2, max_states=1)
+        self.assertTrue(changed["dependsOnRuleOrder"])
+
+    def test_plan_conflicts_keep_the_writers_and_verification_status(self) -> None:
+        entries = rule_order_world()
+        first_rule = next(e for e in entries if e["id"] == "a_rule")
+        first_rule["effects"].insert(0, ["var.permit", "set", True])
+        built = build(entries)
+        for budget, verified in ((20_000, True), (1, False)):
+            with self.subTest(verified=verified), patch("abacist.core._ORDER_CHECK_BUDGET", budget):
+                answer = reachable(built, "shipped", max_depth=2)
+                self.assertEqual(answer["answer"], "yes")
+                self.assertTrue(answer["dependsOnRuleOrder"])
+                conflict, = answer["planWriteConflicts"]
+                self.assertEqual((conflict["step"], conflict["hop"], conflict["ref"]), (1, 1, "var.permit"))
+                self.assertIs(conflict["orderVerified"], verified)
+                self.assertEqual([(w["ruleId"], w["wrote"]) for w in conflict["writers"]],
+                                 [("a_rule", True), ("a_rule", False), ("z_rule", True)])
+                changed = what_if(entries, [{"ref": "var.marker", "value": False}], ["shipped"], max_depth=2)
+                self.assertEqual(changed["goals"][0]["after"]["planWriteConflicts"], [conflict])
+
+    def test_strict_search_reports_rule_conflicts_and_missing_facts_separately(self) -> None:
+        entries = rule_order_world()
+        answer = reachable(build(entries), "shipped", max_depth=2, require_proven=True)
+        self.assertTrue(answer["dependsOnRuleOrder"])
+        self.assertIn("rule_order_dependent", answer["gaps"]["codes"])
+        self.assertNotIn("hard_constraint_pending_facts", answer["gaps"]["codes"])
+
+        entries += [{"kind": "constraint", "id": "ticket", "when": [["var.ticket", "eq", True]]}]
+        pending = reachable(build(entries), "shipped", max_depth=2, require_proven=True)
+        self.assertIn("rule_order_dependent", pending["gaps"]["codes"])
+        self.assertIn("hard_constraint_pending_facts", pending["gaps"]["codes"])
+
+    def test_simulation_flags_conflicts_it_observed_before_pruning(self) -> None:
+        entries = rule_order_world()
+        next(e for e in entries if e["id"] == "a_marker")["actor"] = "worker"
+        built = build(entries)
+        for concurrent in (False, True):
+            with self.subTest(concurrent=concurrent):
+                result = simulate_summary(built, horizon=1, concurrent=concurrent, max_branches=1)
+                self.assertGreater(result["truncatedBranches"], 0)
+                self.assertEqual(result["branchesWithWriteConflicts"], 0)
+                self.assertTrue(result["dependsOnRuleOrder"])
 
 
 class TestSearchGuard(unittest.TestCase):
