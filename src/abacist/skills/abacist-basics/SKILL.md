@@ -53,13 +53,13 @@ field from your own response and the entries you want to record.
 In Git Bash or PowerShell 7, pass the JSON in a single-quoted argument.
 
 ```bash
-abacist record 'release-rehearsal-a1b2c3@94e00df5b5e4856c' --entries-json '[{"kind":"claim","id":"c2","ref":"var.ready","value":true,"evidence":"observed","source":"校验输出 \"通过\"","supersedes":["c1"]}]'
+abacist record 'release-rehearsal-a1b2c3@94e00df5b5e4856c' --entries-json '[{"kind":"claim","id":"c2","ref":"var.ready","value":true,"evidence":"observed","source":"check output \"passed\"","supersedes":["c1"]}]'
 ```
 
 In Windows PowerShell 5.1, use `--%` before the JSON option to pass the quotes through.
 
 ```powershell
-abacist record 'release-rehearsal-a1b2c3@94e00df5b5e4856c' --% --entries-json "[{\"kind\":\"claim\",\"id\":\"c2\",\"ref\":\"var.ready\",\"value\":true,\"evidence\":\"observed\",\"source\":\"校验输出 \\\"通过\\\"\",\"supersedes\":[\"c1\"]}]"
+abacist record 'release-rehearsal-a1b2c3@94e00df5b5e4856c' --% --entries-json "[{\"kind\":\"claim\",\"id\":\"c2\",\"ref\":\"var.ready\",\"value\":true,\"evidence\":\"observed\",\"source\":\"check output \\\"passed\\\"\",\"supersedes\":[\"c1\"]}]"
 ```
 
 ### Unknown is not false
