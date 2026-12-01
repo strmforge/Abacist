@@ -37,6 +37,16 @@ class TestExamples(unittest.TestCase):
         self.assertEqual(out["answerNow"], "yes_if_facts")
         self.assertEqual(out["worthFindingOut"], {"var.regression": True, "var.changelog_reviewed": False})
 
+    @unittest.skipUnless(importlib.util.find_spec("mcp") is not None, "mcp SDK not installed")
+    def test_mcp_cli_handoff(self) -> None:
+        out = load("mcp_cli_handoff")
+        self.assertEqual(out["before"]["answer"], "not_within_depth")
+        self.assertEqual(out["after"]["answer"], "yes")
+        self.assertEqual(out["after"]["basis"], "observed")
+        self.assertEqual(out["after"]["minProvenTicks"], 1)
+        self.assertEqual(out["after"]["plan"], ["replay_offline"])
+        self.assertEqual(out["decisiveFact"]["ref"], "var.cli_can_replay")
+
 
 if __name__ == "__main__":
     unittest.main()

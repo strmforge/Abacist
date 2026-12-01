@@ -270,6 +270,26 @@ Arguments that take JSON accept the text itself or `@file`. Searches accept `--m
 to stop after a time limit. Exit status: 0 on success, 1 when the request is refused (the JSON
 has `"error"`), 3 when a search was stopped by `--max-seconds`, 2 for a malformed command.
 
+### Hand off a world from MCP to the CLI
+
+Point the MCP server and CLI at the same world directory. Pass the receiving agent the
+`id@revision` handle, the question and any new evidence. The receiving agent can read
+`abacist guide abacist-basics`, inspect the claims with `abacist show <handle> --section claims`,
+add a correction with `abacist record <handle> correction.json`, and ask using the new handle
+returned by the write. The earlier revision can still be queried.
+
+Run the [MCP-to-CLI handoff example](examples/mcp_cli_handoff.py) from a checkout with the
+MCP extra installed:
+
+```bash
+python examples/mcp_cli_handoff.py
+```
+
+The script builds a temporary world over MCP stdio, updates it through the CLI, and
+checks that both interfaces agree at both revisions. A failed CLI capability probe initially
+blocks a modeled offline audit. A passing probe after the CLI change replaces that evidence
+and makes the goal reachable in one tick. The example needs no model or API key.
+
 ## Limits
 
 - Abacist checks consistency, not modelling. A wrongly written action gives a wrong answer
