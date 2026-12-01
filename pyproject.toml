@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -24,7 +24,7 @@ mcp = ["mcp>=2.3,<3"]
 
 [project.scripts]
 abacist = "abacist.cli:main"
-abacist-mcp = "abacist.mcp_server:main"
+abacist-mcp = "abacist._mcp_cli:main"
 
 [project.urls]
 Repository = "https://github.com/strmforge/Abacist"

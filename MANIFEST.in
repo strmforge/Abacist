@@ -1,0 +1,3 @@
+include CHANGELOG.md
+include examples/*.py
+include tests/*.py

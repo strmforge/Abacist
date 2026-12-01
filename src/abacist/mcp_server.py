@@ -15,6 +15,11 @@ tasks") on a call get a slow search back as a task instead (see `mcp_tasks`).
 """
 from __future__ import annotations
 
+if __name__ == "__main__":
+    from ._mcp_cli import main as launch
+
+    raise SystemExit(launch())
+
 import argparse
 import contextlib
 import hashlib
@@ -274,7 +279,3 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--max-running must be at least 1 and --max-waiting at least 0")
     create_server(Store(args.root), task_after=args.task_after, max_running=args.max_running,
                   max_waiting=args.max_waiting).run("stdio")
-
-
-if __name__ == "__main__":
-    main()

@@ -49,6 +49,11 @@
   the answer and `job_cancel` to stop the search. Servers also support native MCP tasks
   when the client requests them. Jobs and tasks end with the server process.
 
+### Packaging
+
+- Both MCP launchers print the installation command when the MCP extra is missing.
+- The source distribution includes the changelog, examples, and test helpers.
+
 ## 0.1.0.dev0
 
 Initial public source version with the Python planning and simulation engine, a revisioned

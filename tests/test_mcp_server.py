@@ -24,6 +24,20 @@ if Client is not None:
     from abacist.store import Store
 
 
+class TestMcpLaunchers(unittest.TestCase):
+    def test_missing_sdk_prints_the_install_command(self) -> None:
+        without_sdk = "import runpy, sys; sys.modules['mcp'] = sys.modules['mcp_types'] = None; "
+        for entry in ("from abacist._mcp_cli import main; main()",
+                      "runpy.run_module('abacist.mcp_server', run_name='__main__')"):
+            with self.subTest(entry=entry):
+                result = subprocess.run([sys.executable, "-B", "-c", without_sdk + entry],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn('pip install "abacist[mcp]"', result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+
 def run(coro):
     return asyncio.run(coro)
 
