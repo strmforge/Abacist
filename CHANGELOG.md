@@ -4,9 +4,10 @@
 
 ### Ledger behavior
 
-- Rules now run after each step by default. Add `"settle": true` for a standing rule
-  that also runs at the recorded start. Settling effects must assign values. Planning,
-  simulation and constraint checks use the same starting state.
+- By default, propagation skips the recorded start (tick 0). Add `"settle": true`
+  to run a standing rule at the start. Settling effects must assign values. Rules
+  still run after each step. Planning, simulation and constraint checks use the
+  same starting state.
 - The engine reports a write conflict when changing the execution order of rule firings
   in the same round changes a field's value. Conflicts include the values actually written.
   `orderVerified: false` marks a group whose order check exhausted its budget.
@@ -19,6 +20,8 @@
   results that can depend on rule ordering. `planWriteConflicts` includes the step, hop,
   writes and verification flag for the shown plan. Simulations count affected branches in
   `branchesWithWriteConflicts`. Search results count affected steps in `writeConflictSteps`.
+  Both reachability queries return `undetermined` when the search found no plan and
+  encountered rule-order conflicts.
   Python counterfactuals also report the flag in `goalDelta`, and Python plans can report
   `unknown_rule_order` when conflicts leave hard-constraint proof uncertain.
 - Concurrent planning keeps searching past an early conditional witness for a proven
@@ -35,6 +38,8 @@
 
 - The `abacist` CLI reads and writes the same ledgers as MCP and emits JSON answers.
   `--max-seconds` stops a foreground search cooperatively.
+- MCP and CLI concurrent queries accept `max_joint_steps` from 1 to 16,384 per state,
+  with a default of 4,096.
 - Long MCP searches can return a job id after `wait_seconds`. Use `job_status` to retrieve
   the answer and `job_cancel` to stop the search. Servers also support native MCP tasks
   when the client requests them. Jobs and tasks end with the server process.

@@ -25,7 +25,7 @@ from typing import Any
 
 from . import __version__
 from .core import SearchCancelled, search_guard
-from .service import Service, UsageError
+from .service import MAX_JOINT_STEPS, Service, UsageError
 from .store import Store
 
 
@@ -92,7 +92,8 @@ def _parser() -> argparse.ArgumentParser:
     s = sub.add_parser("ask-concurrent", help="find the earliest goal and proven plans with simultaneous actions")
     s.add_argument("world")
     search_opts(s, depth_arg="--max-ticks")
-    s.add_argument("--max-joint-steps", type=int, default=4096, help="limit legal combinations per state")
+    s.add_argument("--max-joint-steps", type=int, default=4096,
+                   help=f"limit legal combinations per state (1 to {MAX_JOINT_STEPS:,})")
     s.add_argument("--without", nargs="*", default=[], metavar="ACTOR", help="leave these actors out")
     s = sub.add_parser("without", help="does the goal still happen if one actor does nothing")
     s.add_argument("world")

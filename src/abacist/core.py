@@ -1861,7 +1861,7 @@ def plan(
             "structuralGap": None,
             "leverageGap": [],
             "uncomputableOrBlockedReasons": [
-                f"The start state already violates path invariant(s) {init_inv_violated}; every path starts in violation, so nothing is reachable"
+                f"The start state under the evaluated rule order violates path invariant(s) {init_inv_violated}."
             ],
         }
     init_conflicts = _step_write_conflicts(init_prop["writeConflicts"], 0)

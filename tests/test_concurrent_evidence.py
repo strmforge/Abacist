@@ -7,8 +7,8 @@ from abacist import (
     SearchCancelled, StateEffect as E, StatePredicate as P, WorldState, build,
     plan_concurrent, search_guard,
 )
-from abacist.queries import reachable_concurrent
-from test_ledger import claim
+from abacist.queries import reachable, reachable_concurrent
+from test_ledger import claim, rule_order_world
 
 
 GOAL = Goal("done", "done", [P("done", "eq", True)])
@@ -150,6 +150,59 @@ class ConcurrentEvidenceTests(unittest.TestCase):
 
 
 class ConcurrentQueryTests(unittest.TestCase):
+    def test_no_route_after_a_rule_conflict_is_undetermined_in_both_queries(self):
+        entries = rule_order_world()
+        for entry in entries:
+            if entry["kind"] == "rule":
+                entry["effects"][0][2] = entry["id"] == "a_rule"
+        built = build(entries)
+        clean = build([entry for entry in entries if entry["id"] != "a_rule"])
+        for query, limits in ((reachable, {"max_depth": 2}), (reachable_concurrent, {"max_ticks": 2})):
+            with self.subTest(query=query.__name__):
+                result = query(built, "shipped", **limits)
+                self.assertEqual(result["answer"], "undetermined")
+                self.assertTrue(result["dependsOnRuleOrder"])
+                self.assertFalse(result["search"]["truncated"])
+                self.assertIn("rule_order_dependent", result["gaps"]["codes"])
+                self.assertEqual(query(clean, "shipped", **limits)["answer"], "not_within_depth")
+
+    def test_start_invariant_violation_keeps_order_uncertainty(self):
+        entries = rule_order_world()
+        for entry in entries:
+            if entry["kind"] == "rule":
+                entry["settle"] = True
+                entry.pop("source_when")
+                entry["effects"][0][2] = entry["id"] == "a_rule"
+        entries.append({"kind": "constraint", "id": "permit", "scope": "path",
+                        "when": [["var.permit", "eq", True]]})
+        conflicted = build(entries)
+        definite = build([entry for entry in entries if entry["id"] != "a_rule"])
+        for query in (reachable, reachable_concurrent):
+            for built, answer, order_dependent in ((conflicted, "undetermined", True), (definite, "no", False)):
+                with self.subTest(query=query.__name__, order_dependent=order_dependent):
+                    result = query(built, "shipped")
+                    self.assertEqual(result["answer"], answer)
+                    self.assertIs(result["dependsOnRuleOrder"], order_dependent)
+                    self.assertEqual(result["gaps"]["startViolates"], ["permit"])
+                    self.assertEqual(bool(result.get("startWriteConflicts")), order_dependent)
+
+    def test_migration_preconditions_require_an_earlier_tick_for_checks(self):
+        checks = [[f"var.{actor}_compatible", "eq", True] for actor in ("api", "worker")]
+        entries = [
+            {"kind": "goal", "id": "migrated", "when": [["var.migrated", "eq", True]]},
+            *[{"kind": "action", "id": f"check_{actor}", "actor": actor,
+               "effects": [[f"var.{actor}_compatible", "set", True]]} for actor in ("api", "worker")],
+        ]
+        migrate = {"kind": "action", "id": "migrate", "actor": "dba",
+                   "effects": [["var.migrated", "set", True]]}
+        final = {"kind": "constraint", "id": "compatible", "scope": "final", "when": checks}
+        final_only = reachable_concurrent(build([*entries, migrate, final]), "migrated", max_ticks=2)
+        prerequisite = reachable_concurrent(build([*entries, {**migrate, "pre": checks}]), "migrated", max_ticks=2)
+        self.assertEqual(final_only["minProvenTicks"], 1)
+        self.assertEqual(prerequisite["minProvenTicks"], 2)
+        self.assertEqual([[a["action"] for a in tick["actions"]] for tick in prerequisite["plan"]["steps"]],
+                         [["check_api", "check_worker"], ["migrate"]])
+
     def test_earliest_proven_plan_traces_rules_at_joint_tick_boundaries(self):
         answer = reachable_concurrent(build(parallel_release_world()), "deployed", max_ticks=2)
         self.assertEqual((answer["answer"], answer["minTicks"], answer["minProvenTicks"]), ("yes", 1, 2))

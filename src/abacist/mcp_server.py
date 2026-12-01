@@ -31,7 +31,7 @@ from mcp.shared.exceptions import MCPError
 from . import __version__
 from .core import SearchCancelled
 from .mcp_tasks import Jobs, TasksExtension
-from .service import SKILLS_DIR, Service, Skill, UsageError, load_skills
+from .service import MAX_JOINT_STEPS, SKILLS_DIR, Service, Skill, UsageError, load_skills
 from .store import Store
 from .world import EVIDENCE
 
@@ -181,8 +181,8 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
         "Find the earliest tick at which a goal can be reached when different actors can act together. "
         "`goal` is a goal id or {'when': [[ref, op, value], ...]}. Reports the earliest goal witness, "
         "the earliest proven plan and its evidence, and any faster plan still needing checks. "
-        "`max_joint_steps` limits legal combinations per state. Truncated searches report the minima "
-        "among routes found." + WAIT_DOC))
+        f"`max_joint_steps` limits legal combinations per state (1 to {MAX_JOINT_STEPS:,}). "
+        "Truncated searches report minima among routes found." + WAIT_DOC))
     async def ask_concurrent(world: str, goal: str | dict[str, Any], max_ticks: int = 6, max_states: int = 20_000,
                              max_joint_steps: int = 4096, without_actors: list[str] | None = None,
                              wait_seconds: float = 20) -> dict[str, Any]:

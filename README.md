@@ -66,8 +66,8 @@ a decision with unknown facts.
 | `yes` | a plan exists and every hard constraint on it can be evaluated |
 | `yes_if_facts` | a plan exists, but facts its hard constraints need are not recorded |
 | `not_within_depth` | no plan within the search depth; deeper plans were not searched |
-| `no` | the starting state already breaks a hard invariant |
-| `undetermined` | a budget cut the search short, or the concurrent search found no route and encountered rule-order conflicts |
+| `no` | a definitive hard path-invariant violation at the start |
+| `undetermined` | a budget cut the search short, or the search found no plan and encountered rule-order conflicts |
 
 | basis | meaning |
 |---|---|
@@ -122,8 +122,14 @@ matters. Values the rules actually produced are listed under `derived`.
 Use the MCP tool `ask_concurrent(world, goal)` or `abacist ask-concurrent <handle> <goal>`
 to find the earliest tick that a goal can be reached. Each tick lets different actors take
 one action each when those actions can safely run together. Use `max_ticks` (default 6),
-`max_states` (default 20,000) and `max_joint_steps` (default 4096 per state) to bound the search.
+`max_states` (default 20,000) and `max_joint_steps` (1 to 16,384 per state, default 4,096)
+to bound the search.
 The CLI accepts `--max-ticks`, `--max-states` and `--max-joint-steps`.
+
+Every action checks its `pre` against the state at the start of its tick. If a migration
+requires earlier compatibility checks, put those requirements in the migration action's `pre`.
+A final constraint checks the goal state. When it is the only compatibility requirement,
+the check actions and the migration can share a tick.
 
 `minTicks` is the earliest tick with a goal witness. `minProvenTicks` is the earliest tick
 with a witness whose hard constraints are satisfied in their required scope and whose rules

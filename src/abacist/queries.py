@@ -12,7 +12,7 @@ and its answer is one of
     "yes_if_facts"        a plan exists, but hard-constraint facts it needs are not recorded
     "not_within_depth"    the search within max_depth was exhausted without a plan
     "no"                  the starting state already breaks a hard path invariant
-    "undetermined"        the search budget ran out first; nothing is known either way
+    "undetermined"        a budget ended the search or rule conflicts leave reachability unresolved
 
 Every answer also says `dependsOnRuleOrder`: true when what it reports was computed through a
 step whose rules wrote a field in an order-dependent way (a write conflict: the value depended
@@ -46,7 +46,7 @@ from .core import (
 from .world import Built, build, norm_ref
 
 ANSWER = {"proven": "yes", "pending_facts": "yes_if_facts", "unreachable": "not_within_depth",
-          "undetermined_truncated": "undetermined", "undetermined_rule_order": "not_within_depth"}
+          "undetermined_truncated": "undetermined", "undetermined_rule_order": "undetermined"}
 _WEAKNESS = {"hypothetical": 0, "assumed": 1, "absent": 1, "reported": 2, "closed": 3, "observed": 3}
 
 
@@ -512,8 +512,8 @@ def reachable(
         broken = [c for c in built.constraints if c.severity == "hard" and c.scope == "path"
                   and c.id in {v["constraintId"] for v in start["violated"]}]
         if broken:
-            # The start state itself breaks an invariant: no depth would help.
-            out["answer"] = "no"
+            if status == "unreachable":
+                out["answer"] = "no"
             cf = _constraint_facts(built, broken)
             out["basis"] = cf["basis"]
             out["dependsOn"] = cf["facts"]
@@ -570,7 +570,7 @@ def reachable_concurrent(
     status = res["reachabilityStatus"]
     out: dict[str, Any] = {
         "goal": {"id": g.id, "label": g.label, "when": [p.describe() for p in g.conditions]},
-        "answer": "undetermined" if status == "undetermined_rule_order" else ANSWER.get(status, "yes"),
+        "answer": ANSWER.get(status, status),
         "reachabilityStatus": status,
         "minTicks": res["minTicks"],
         "minProvenTicks": res["minProvenTicks"],
@@ -605,7 +605,7 @@ def reachable_concurrent(
             violated = {v["constraintId"] for v in start["violated"]}
             broken = [c for c in built.constraints if c.severity == "hard" and c.scope == "path" and c.id in violated]
             if broken:
-                if not out["dependsOnRuleOrder"]:
+                if status == "unreachable":
                     out["answer"] = "no"
                 cf = _constraint_facts(built, broken)
                 out.update(basis=cf["basis"], dependsOn=cf["facts"])

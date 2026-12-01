@@ -13,6 +13,7 @@ from .store import StaleRevision, Store, UnknownWorld
 from .world import Built, WorldError, build
 
 SKILLS_DIR = Path(__file__).resolve().parent / "skills"
+MAX_JOINT_STEPS = 16_384
 
 
 class UsageError(Exception):
@@ -138,8 +139,8 @@ class Service:
             raise UsageError("max_ticks must be between 0 and 50")
         if not 1 <= max_states <= 2_000_000:
             raise UsageError("max_states must be between 1 and 2,000,000")
-        if max_joint_steps < 1:
-            raise UsageError("max_joint_steps must be at least 1")
+        if not 1 <= max_joint_steps <= MAX_JOINT_STEPS:
+            raise UsageError(f"max_joint_steps must be between 1 and {MAX_JOINT_STEPS:,}")
         handle, _, built = self.open_world(world)
         out = self._answer(reachable_concurrent, built, goal, max_ticks=max_ticks, max_states=max_states,
                            max_joint_steps=max_joint_steps, without_actors=without_actors or [])

@@ -58,7 +58,9 @@ so with a `closed` entry and the search you did:
 - `schema`: one action for every combination of parameters, e.g. anyone of type person can
   tell anyone else; placeholders `{name}` are filled in.
 - `constraint` with `"scope": "path"`: must hold in every state (an invariant).
-  With `"scope": "final"` (default): judged on the end state only.
+  With `"scope": "final"` (default): judged on the end state only. Put requirements
+  that must hold before an action in that action's `pre`. In concurrent planning,
+  all `pre` checks use the state at the start of the tick.
 - `goal`: `{"id", "when": [...]}`.
 - `rule`: `{"id", "relation_type", "source_when", "target_when", "effects"}` fires along every
   relation of that type (`{src}`, `{dst}` are bound), once after every step. By default it is a
@@ -83,8 +85,9 @@ so with a `closed` entry and the search you did:
   `minProvenTicks` when different actors can act in the same tick. Read the actions grouped
   by tick in `plan.steps`, and check `fasterUnprovenPlan` for a faster route that still needs
   facts or conflict resolution. A proven plan may rely on reported facts in `dependsOn`.
-  `max_joint_steps` caps legal combinations per state. If `search.truncated` is true, the
-  two tick counts apply only to routes found. See `search.stateBudgetTruncated` and
+  `max_joint_steps` caps legal combinations per state (1 to 16,384, default 4,096).
+  If `search.truncated` is true, the two tick counts apply only to routes found.
+  See `search.stateBudgetTruncated` and
   `search.jointStepEnumerationTruncated` for which limits were reached.
 - `ask_without(world, goal, actor)`: does it still happen if this actor does nothing?
 - `ask_what_if(world, changes, goals)`: what changes if some facts were different.
@@ -116,8 +119,8 @@ and `--max-seconds` limits a foreground search.
 - `yes` with `depends_on_reports` or `depends_on_assumptions`: state the condition. Name the
   weakest facts from `dependsOn`.
 - `yes_if_facts`: not established. List `pendingHardFacts` as open questions.
-- `not_within_depth`: only "no plan within N steps". `undetermined`: nothing is known; the
-  search budget ran out.
+- `not_within_depth`: no plan within the searched depth. For `undetermined`, explain whether
+  a budget cut the search short or rule-order conflicts left reachability unresolved.
 - `missingFacts` and `contested` are what to find out next. Look them up with your own tools
   or ask the user; record the answer with its source, then ask again.
 

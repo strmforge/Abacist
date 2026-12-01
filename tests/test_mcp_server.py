@@ -103,6 +103,7 @@ class TestServer(unittest.TestCase):
 @unittest.skipIf(Client is None, "mcp SDK not installed")
 class TestStdio(unittest.TestCase):
     def test_concurrent_tool_matches_cli_on_the_same_revision(self) -> None:
+        limit = 16_384
         with tempfile.TemporaryDirectory() as root:
             source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
             server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "abacist.mcp_server", "--root", root],
@@ -112,16 +113,25 @@ class TestStdio(unittest.TestCase):
                 async with Client(server, read_timeout_seconds=10) as c:
                     h0 = payload(await c.call_tool("world_new", {"title": "parallel release"}))["world"]
                     rec = payload(await c.call_tool("world_record", {"world": h0, "entries": parallel_release_world()}))
-                    return payload(await c.call_tool("ask_concurrent", {"world": rec["world"], "goal": "deployed",
-                                                                        "max_ticks": 2, "max_joint_steps": 3}))
+                    args = {"world": rec["world"], "goal": "deployed", "max_ticks": 2}
+                    accepted = await c.call_tool("ask_concurrent", {**args, "max_joint_steps": limit})
+                    rejected = await c.call_tool("ask_concurrent", {**args, "max_joint_steps": limit + 1})
+                    return payload(accepted), rejected
 
-            mcp_answer = run(go())
-            cli = subprocess.run([sys.executable, "-B", "-m", "abacist.cli", "--root", root,
-                                  "ask-concurrent", mcp_answer["world"], "deployed", "--max-ticks", "2",
-                                  "--max-joint-steps", "3"], capture_output=True, check=True, timeout=10,
-                                 env={**os.environ, **source_env})
+            mcp_answer, mcp_error = run(go())
+            command = [sys.executable, "-B", "-m", "abacist.cli", "--root", root,
+                       "ask-concurrent", mcp_answer["world"], "deployed", "--max-ticks", "2", "--max-joint-steps"]
+            env = {**os.environ, **source_env}
+            cli = subprocess.run([*command, str(limit)], capture_output=True, check=True, timeout=10, env=env)
+            cli_error = subprocess.run([*command, str(limit + 1)], capture_output=True, timeout=10, env=env)
         self.assertEqual(json.loads(cli.stdout), mcp_answer)
         self.assertEqual((mcp_answer["minTicks"], mcp_answer["minProvenTicks"]), (1, 2))
+        self.assertEqual(mcp_answer["search"]["maxJointSteps"], limit)
+        self.assertEqual(cli_error.returncode, 1)
+        self.assertTrue(mcp_error.is_error)
+        error = "max_joint_steps must be between 1 and 16,384"
+        self.assertEqual(json.loads(cli_error.stdout)["error"], error)
+        self.assertIn(error, mcp_error.content[0].text)
 
 
 @unittest.skipIf(Client is None, "mcp SDK not installed")

@@ -21,6 +21,18 @@ what they showed and checks plans against it. Read abacist-basics first.
   cannot be undone in the label.
 - Path invariants (`"scope": "path"`): what must stay true at every step - "every running
   service can read the current schema", "the build passes", "no request path returns 500".
+- Migration prerequisites: if both services must confirm compatibility before migration,
+  require both checks in the migration action's `pre`.
+
+  ```json
+  {"kind": "action", "id": "migrate", "actor": "dba",
+   "pre": [["var.api_compatible", "eq", true], ["var.worker_compatible", "eq", true]],
+   "effects": [["var.migrated", "set", true]]}
+  ```
+
+  Each tick evaluates `pre` on its starting state. The checks may run together in an earlier
+  tick. With only a final constraint requiring both checks, the checks and the migration can
+  run on the same tick.
 
 ## Questions that pay off
 
