@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -62,7 +63,7 @@ class TestServer(unittest.TestCase):
         names = {t.name for t in tools}
         self.assertEqual({"world_new", "world_record", "ask_reachable", "ask_concurrent", "ask_what_if", "ask_without",
                           "check_constraints", "simulate", "world_show", "world_list", "abacist_guide", "job_status",
-                          "job_cancel"}, names)
+                          "job_cancel", "world_check_anchors"}, names)
         concurrent = next(t for t in tools if t.name == "ask_concurrent")
         self.assertTrue({"max_joint_steps", "wait_seconds"} <= concurrent.input_schema["properties"].keys())
         non_ascii = re.compile("[^" + chr(0) + "-" + chr(127) + "]")
@@ -116,6 +117,46 @@ class TestServer(unittest.TestCase):
 
 @unittest.skipIf(Client is None, "mcp SDK not installed")
 class TestStdio(unittest.TestCase):
+    def test_anchor_checks_match_cli_on_the_same_revision(self) -> None:
+        source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+        env = {**os.environ, **source_env}
+        with tempfile.TemporaryDirectory() as tmp:
+            base, root = Path(tmp) / "sources", Path(tmp) / "worlds"
+            base.mkdir()
+            (base / "note.txt").write_bytes(b"header\r\nready\r\n")
+            digest = hashlib.sha256(b"ready\n").hexdigest()
+            server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "abacist.mcp_server",
+                                                                        "--root", str(root)], env=source_env)
+            command = [sys.executable, "-B", "-m", "abacist.cli", "--root", str(root), "check-anchors"]
+            entries = [{"kind": "claim", "id": "c1", "ref": "var.ready", "value": True, "evidence": "observed",
+                        "source": "readiness log", "anchors": [{"path": "note.txt", "lines": [2, 2], "sha256": digest},
+                                                              {"path": "missing.txt"}]}]
+
+            async def go():
+                async with Client(server, read_timeout_seconds=10) as c:
+                    empty = payload(await c.call_tool("world_new", {"title": "source checks"}))["world"]
+                    handle = payload(await c.call_tool("world_record", {"world": empty, "entries": entries}))["world"]
+                    listed = (await c.list_tools()).tools
+                    self.assertEqual(len(listed), 14)
+                    mcp = await c.call_tool("world_check_anchors", {"world": handle, "base_dir": str(base)})
+                    self.assertFalse(mcp.is_error)
+                    cli = subprocess.run([*command, handle, "--base-dir", str(base)], env=env, capture_output=True,
+                                         check=True, timeout=10)
+                    self.assertEqual(json.loads(cli.stdout), payload(mcp))
+                    self.assertEqual(payload(mcp), {"world": handle, "checks": [
+                        {"claim": "c1", "path": "note.txt", "lines": [2, 2], "status": "unchanged", "actualSha256": digest},
+                        {"claim": "c1", "path": "missing.txt", "status": "missing"},
+                    ]})
+                    missing_base = str(base / "missing")
+                    mcp = await c.call_tool("world_check_anchors", {"world": handle, "base_dir": missing_base})
+                    cli = subprocess.run([*command, handle, "--base-dir", missing_base], env=env, capture_output=True,
+                                         timeout=10)
+                    self.assertTrue(mcp.is_error)
+                    self.assertEqual(cli.returncode, 1)
+                    self.assertEqual(json.loads(cli.stdout)["error"], mcp.content[0].text)
+
+            run(go())
+
     def test_incomplete_handles_match_cli_errors_and_preserve_history(self) -> None:
         source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
         cli_env = {**os.environ, **source_env}

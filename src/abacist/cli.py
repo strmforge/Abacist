@@ -6,6 +6,7 @@ JSON object (or, for `guide`, the guide text) on standard output:
     abacist new "release"                         -> {"world": "release-1a2b3c@..."}
     abacist record <handle> entries.json          (or "-" to read the entries from stdin)
     abacist record <handle> --entries-json '[...]'
+    abacist check-anchors <handle> --base-dir <directory>
     abacist ask <handle> migrated
     abacist ask <handle> --when '[["entity.db.schema", "eq", 2]]'
     abacist ask-concurrent <handle> migrated --max-ticks 3
@@ -79,6 +80,9 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("world")
     s.add_argument("--section", default="summary", choices=["summary", "claims", "entries"])
     s.add_argument("--prefix", default="", help="with --section claims: only refs starting with this")
+    s = sub.add_parser("check-anchors", help="verify recorded source anchors without changing the world")
+    s.add_argument("world", help="complete handle '<id>@<revision>' to verify")
+    s.add_argument("--base-dir", required=True, help="only read source files inside this directory")
 
     def search_opts(s: argparse.ArgumentParser, goal: bool = True, *, depth_arg: str = "--max-depth") -> None:
         if goal:
@@ -139,6 +143,8 @@ def run(args: argparse.Namespace, svc: Service) -> Any:
         return svc.world_record(args.world, entries)
     if c == "show":
         return svc.world_show(args.world, args.section, args.prefix)
+    if c == "check-anchors":
+        return svc.world_check_anchors(args.world, args.base_dir)
     if c == "check":
         return svc.check_constraints(args.world)
     if c == "guide":

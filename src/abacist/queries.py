@@ -83,7 +83,13 @@ def _describe_support(built: Built, ref: str, absent_ops: set[str]) -> dict[str,
     if s is not None:
         out = {"ref": ref, "value": s["value"], "evidence": s["evidence"]}
         if s["claims"]:
-            out["sources"] = [{"claim": c["id"], "evidence": c["evidence"], "source": c["source"]} for c in s["claims"]]
+            sources = []
+            for claim in s["claims"]:
+                source = {"claim": claim["id"], "evidence": claim["evidence"], "source": claim["source"]}
+                if "anchors" in claim:
+                    source["anchors"] = claim["anchors"]
+                sources.append(source)
+            out["sources"] = sources
         if s["closedBy"]:
             out["closedBy"] = s["closedBy"]
         return out

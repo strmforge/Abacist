@@ -12,6 +12,12 @@
 - Serial and concurrent queries add `earliest.reachable` and `earliest.proven`. Each
   identifies its witness and lists its `reported` and `assumed` dependencies next to the
   tick count. Serial queries now look past conditional witnesses for an earliest proof.
+- Claims can carry source `anchors` with a path, optional line range and section, and an
+  optional SHA-256. In `dependsOn`, source claims include their anchor locations. Use
+  `abacist check-anchors` or the MCP tool `world_check_anchors` to check source files against
+  a pinned world revision without changing the ledger.
+- The usage guides and README explain when the cost of setting up a ledger is worthwhile
+  and when to do the work directly.
 
 ## 0.1.0 (2026-12-02)
 

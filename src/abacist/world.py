@@ -8,7 +8,8 @@ Entry kinds
 -----------
 entity      {"kind": "entity", "id", "type", "label"?}
 relation    {"kind": "relation", "id", "source", "target", "type", "active"?, "weight"?}
-claim       {"kind": "claim", "id", "ref", "value", "evidence", "source", "supersedes"?: [ids]}
+claim       {"kind": "claim", "id", "ref", "value", "evidence", "source", "supersedes"?: [ids],
+             "anchors"?: [{"path", "lines"?, "section"?, "sha256"?}]}
               evidence is one of
                 "observed"  seen directly: tool output, a file line, a measurement
                 "reported"  someone said so
@@ -51,6 +52,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .anchors import anchor_errors, anchor_location
 from .core import (
     Action,
     Constraint,
@@ -210,6 +212,8 @@ def validate_entries(existing: list[dict[str, Any]], new: list[dict[str, Any]]) 
                 errors.append(f"{where}: evidence must be one of {', '.join(EVIDENCE)}")
             if not isinstance(e.get("source"), str) or not e["source"].strip():
                 errors.append(f"{where}: claim needs a non-empty 'source' (where the value came from)")
+            if "anchors" in e:
+                errors.extend(anchor_errors(e["anchors"], f"{where}.anchors"))
             sup = e.get("supersedes", [])
             if not isinstance(sup, list) or any(s not in ids for s in sup):
                 errors.append(f"{where}: 'supersedes' must list existing entry ids")
@@ -308,6 +312,11 @@ def build(entries: list[dict[str, Any]], *, overrides: list[dict[str, Any]] | No
     claims: dict[str, list[dict[str, Any]]] = {}
     for e in live:
         if e["kind"] == "claim":
+            if "anchors" in e:
+                problems = anchor_errors(e["anchors"], f"claim {e['id']}.anchors")
+                if problems:
+                    errors.extend(problems)
+                    continue
             claims.setdefault(norm_ref(e["ref"]), []).append(e)
     for o in overrides or []:
         ref = norm_ref(o["ref"])
@@ -318,7 +327,12 @@ def build(entries: list[dict[str, Any]], *, overrides: list[dict[str, Any]] | No
     contested: list[dict[str, Any]] = []
     for ref, cs in sorted(claims.items()):
         values = {canonical(c["value"]) for c in cs}
-        brief = [{"id": c["id"], "value": c["value"], "evidence": c["evidence"], "source": c["source"]} for c in cs]
+        brief = []
+        for claim in cs:
+            row = {k: claim[k] for k in ("id", "value", "evidence", "source")}
+            if claim.get("anchors"):
+                row["anchors"] = [anchor_location(anchor) for anchor in claim["anchors"]]
+            brief.append(row)
         if len(values) > 1:
             contested.append({"ref": ref, "claims": brief})
             continue

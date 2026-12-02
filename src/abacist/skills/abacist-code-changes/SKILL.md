@@ -1,12 +1,12 @@
 ---
 name: abacist-code-changes
-description: Use Abacist when changing software - multi-step migrations and releases, changes that other code depends on, and several agents or branches working at once. Keeps claims about the code tied to the tool output that showed them.
+description: Use Abacist for multi-step releases, migrations, and software changes involving several agents or dependencies. Skip for a one-step edit to one file or an answer you can verify in a single read.
 ---
 
 # Code changes with Abacist
 
-Abacist does not read code. Your tools do (search, tests, type checks, logs); Abacist keeps
-what they showed and checks plans against it. Read abacist-basics first.
+Use search, tests, type checks, and logs to establish facts. Abacist keeps what they showed
+and checks plans against it. Read abacist-basics first.
 
 ## What to model
 
@@ -33,6 +33,17 @@ what they showed and checks plans against it. Read abacist-basics first.
   Each tick evaluates `pre` on its starting state. The checks may run together in an earlier
   tick. With only a final constraint requiring both checks, the checks and the migration can
   run on the same tick.
+
+Anchor a claim to the relevant lines of a saved tool result.
+
+```json
+{"kind": "claim", "id": "c_api_ready", "ref": "entity.api.ready", "value": true,
+ "evidence": "observed", "source": "The readiness probe passed for the candidate build.",
+ "anchors": [{"path": "checks/readiness.log", "lines": [2, 4], "section": "Candidate probe"}]}
+```
+
+Pass the directory containing `checks` to the anchor check. Record the returned `actualSha256`
+to check later whether those lines changed.
 
 ## Questions that pay off
 

@@ -1,12 +1,22 @@
 ---
 name: abacist-basics
-description: How to use the Abacist tools - record facts with their evidence, describe actions and constraints, ask what is reachable, and report answers without overstating them. Read before the first Abacist call.
+description: Use Abacist to record evidence, model actions and constraints, and ask what is reachable. Read before the first Abacist call. Skip for one-step edits, one-person work with settled facts, or questions a single read answers.
 ---
 
 # Abacist basics
 
-Abacist exposes 13 MCP tools. You put facts and rules in; it answers what can happen,
+Abacist exposes 14 MCP tools. You put facts and rules in; it answers what can happen,
 what is missing, and what each answer rests on. It never fills a gap for you.
+
+## When to skip Abacist
+
+Work directly when one step in one file resolves the task, a single person can do it and
+the relevant facts are settled, or reading the source once gives you the answer.
+
+Build a ledger when several people or work streams move in parallel, steps must happen in
+order, reported or assumed facts could change a decision, the work will pass to another
+agent or session, or the plan needs repeated revisions. Budget time to check and model
+the facts before running the tools.
 
 ## 1. Open or create a world
 
@@ -42,6 +52,30 @@ One `world_record` call takes a list of entries:
 - Every entry's `id` uses ASCII letters, digits, `_`, `-` and `:` only, starts with a letter,
   digit or `_`, and has at most 128 characters. No dots: dots separate the parts of a
   reference (`c_db_1`, not `db.c1`).
+
+### Source anchors
+
+Use a claim's optional `anchors` list to point back to the exact source. Each anchor has a
+`path`, optional inclusive `lines` `[first, last]` starting at 1, an optional `section`
+label, and an optional 64-digit hexadecimal `sha256`. The ledger stores the path as given
+and checks only the format at record time. Prefer paths relative to the source directory
+so the same ledger works on another machine. `dependsOn` includes anchor locations with their
+source claims. The raw ledger entries retain the hashes.
+
+To verify, call `world_check_anchors(world, base_dir)` or run
+`abacist check-anchors <handle> --base-dir ./sources`. Pass a complete world handle. The check
+reports each recorded anchor at that revision, including historical claims in that revision.
+It reads only regular files whose resolved paths stay inside `base_dir`, up to 4 MiB per file,
+and leaves the ledger intact.
+
+The check decodes the file as UTF-8, changes CRLF and lone CR to LF (`\n`), and hashes the
+UTF-8 bytes of the selected lines or the whole file. A selected line includes its LF if it had
+a line ending. A trailing LF adds no extra line. The UTF-8 BOM, if present, is part of the text.
+`section` is a label for the reader.
+Results include `unchanged`, `changed`, `missing`, `lines_out_of_range` and `no_hash`.
+An escaping path returns `outside_base`. Other read failures use `not_a_file`, `too_large`,
+`invalid_utf8` or `unreadable`. A readable selection reports `actualSha256`, even if you
+have yet to record a hash.
 
 ### From the command line
 

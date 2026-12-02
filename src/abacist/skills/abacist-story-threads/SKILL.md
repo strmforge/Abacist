@@ -1,6 +1,6 @@
 ---
 name: abacist-story-threads
-description: Use Abacist when planning fiction or any story with several characters - who knows what, which threads move without the protagonist, where plans collide, and whether a scene contradicts what was already established.
+description: Use Abacist to track who knows what, parallel story threads, and continuity across scenes. Skip when a single read settles the question or the task is a straightforward edit to one scene.
 ---
 
 # Story threads with Abacist
@@ -21,6 +21,17 @@ characters do; Abacist checks what follows from it.
   they must be) and effects.
 - Path invariants for continuity: "one person cannot be in two places", "a character cannot
   act on a fact before learning it".
+
+Anchor facts about who saw or learned something to the passage that establishes it.
+
+```json
+{"kind": "claim", "id": "c_letter_read", "ref": "entity.courier.knows_letter", "value": true,
+ "evidence": "observed", "source": "The courier reads the letter in the departure scene.",
+ "anchors": [{"path": "draft/chapter-03.md", "lines": [24, 27], "section": "Departure"}]}
+```
+
+Use the directory containing `draft` as the base when checking a revised manuscript.
+Save the returned `actualSha256` when you want to compare this passage after later edits.
 
 ## Questions that pay off
 

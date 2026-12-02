@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .anchors import check_anchors
 from .queries import check_now, reachable, reachable_concurrent, simulate_summary, what_if, without_actor
 from .store import StaleRevision, Store, UnknownWorld
 from .world import Built, WorldError, build
@@ -59,12 +60,19 @@ class Service:
         self.store = store or Store()
         self.skills = skills if skills is not None else load_skills()
 
-    def open_world(self, world: str) -> tuple[str, list[dict[str, Any]], Built]:
+    def _load_world(self, world: str) -> tuple[str, list[dict[str, Any]]]:
         try:
             self.store.require_full_handle(world)
             wid, rev, entries, _ = self.store.load(world)
-            return self.store.handle(wid, rev), entries, build(entries)
-        except (UnknownWorld, ValueError, WorldError) as exc:
+            return self.store.handle(wid, rev), entries
+        except (UnknownWorld, ValueError) as exc:
+            raise UsageError(str(exc)) from exc
+
+    def open_world(self, world: str) -> tuple[str, list[dict[str, Any]], Built]:
+        handle, entries = self._load_world(world)
+        try:
+            return handle, entries, build(entries)
+        except ValueError as exc:
             raise UsageError(str(exc)) from exc
 
     @staticmethod
@@ -126,6 +134,14 @@ class Service:
             "constraints": [c.id for c in built.constraints],
             "warnings": built.warnings,
         }
+
+    def world_check_anchors(self, world: str, base_dir: str) -> dict[str, Any]:
+        handle, entries = self._load_world(world)
+        try:
+            checks = check_anchors(entries, base_dir)
+        except ValueError as exc:
+            raise UsageError(str(exc)) from exc
+        return {"world": handle, "checks": checks}
 
     # -- questions
     def ask_reachable(self, world: str, goal: str | dict[str, Any], max_depth: int = 6, max_states: int = 20_000,

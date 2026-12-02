@@ -165,7 +165,8 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
         "Append entries to a world. Pass the handle you last received; if the world changed since, "
         "the write is refused and nothing is stored. Entry kinds: entity, relation, claim, closed, action, "
         "schema, constraint, rule, goal, retract (see the abacist-basics guide). Every claim needs evidence "
-        f"({', '.join(EVIDENCE)}) and a source. Returns the new handle, plus warnings and contested fields."))
+        f"({', '.join(EVIDENCE)}) and a source. Claims may include source anchors, which are stored without "
+        "reading any source file. Returns the new handle, plus warnings and contested fields."))
     def world_record(world: str, entries: list[dict[str, Any]]) -> dict[str, Any]:
         return _tool_errors(lambda: svc.world_record(world, entries))
 
@@ -174,6 +175,13 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
         "evidence and sources, optionally filtered by ref_prefix) or 'entries' (the raw ledger)."))
     def world_show(world: str, section: str = "summary", ref_prefix: str = "") -> dict[str, Any]:
         return _tool_errors(lambda: svc.world_show(world, section, ref_prefix))
+
+    @server.tool(description=(
+        "Check the recorded source anchors in one world revision. Pass the full world handle and an existing "
+        "base_dir on the server's machine. Only files inside that directory are read. Reports each anchor's "
+        "status and computed hash for readable selections without returning source text or changing the ledger."))
+    def world_check_anchors(world: str, base_dir: str) -> dict[str, Any]:
+        return _tool_errors(lambda: svc.world_check_anchors(world, base_dir))
 
     @server.tool(description=(
         "Can a goal be reached from the recorded facts, and how? `goal` is a goal id or "

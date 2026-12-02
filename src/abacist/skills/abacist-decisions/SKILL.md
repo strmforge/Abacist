@@ -1,6 +1,6 @@
 ---
 name: abacist-decisions
-description: Use Abacist when a decision depends on facts you do not have yet - to see which unknowns actually change the decision, and which are not worth finding out.
+description: Use Abacist to see which missing facts could change a decision. Skip when the relevant facts are settled and a single read or direct check gives the answer.
 ---
 
 # Decisions under missing facts

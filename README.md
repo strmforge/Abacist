@@ -20,6 +20,13 @@ are reported, not silently resolved. Every answer names its weakest fact.
 The name comes from the abacists, who calculated on counting boards step by step, in plain
 sight, so anyone could check the work.
 
+### When to skip Abacist
+
+Work directly when one edit to one file is enough, one person can do it with settled facts, or
+a single read gives the answer. A ledger earns its setup time when people or work streams run in parallel,
+steps depend on each other, a reported or assumed fact could change the decision, or the work
+will be handed off or revised several times.
+
 ## Install
 
 ```bash
@@ -209,6 +216,13 @@ A world is an ordered list of entries: `entity`, `relation`, `claim`, `closed`, 
 (`observed`, `reported`, `assumed`) and a `source`. A `closed` entry declares that a search
 was complete, so missing values of that field mean a stated default rather than "unknown".
 
+A claim can include `anchors`, a list of source locations such as
+`{"path": "notes/checks.txt", "lines": [4, 6], "section": "Readiness"}`. An optional
+`sha256` lets you check later whether the selected text changed. Recording only validates
+the anchor's format. In `dependsOn`, anchors travel with their source claims as locations.
+Use `world_check_anchors` over MCP or `abacist check-anchors` with a source directory to
+verify them. See the [hash and line rules](src/abacist/skills/abacist-basics/SKILL.md#source-anchors).
+
 Worlds are stored as JSON-lines files. Revisions are a hash chain over the entries, so a
 handle `id@revision` names exactly one state of the ledger, the same entries give the same
 revision anywhere, and every answer can be recomputed later. Writes name the revision they
@@ -223,7 +237,7 @@ abacist-mcp --root ./worlds
 ```
 
 It speaks MCP over stdio (protocol 2026-07-28, with fallback for older clients through the
-SDK). The thirteen tools are `world_new`, `world_list`, `world_record`, `world_show`,
+SDK). The fourteen tools are `world_new`, `world_list`, `world_record`, `world_show`, `world_check_anchors`,
 `ask_reachable`, `ask_concurrent`, `ask_without`, `ask_what_if`, `check_constraints`, `simulate`,
 `job_status`, `job_cancel`, `abacist_guide`. Everything works with plain tool calls, so any
 MCP client can use all of it; two MCP extensions improve it where the client supports them.
@@ -288,12 +302,12 @@ directory, pass the same `--root DIR` to both.
 
 These commands were checked with Claude Code 2.1.334 (`claude mcp get abacist` reports it
 connected, from Bash and from PowerShell) and Codex CLI 0.172 (the configuration it writes);
-started the same way, the server listed all thirteen tools to an MCP client.
+the current stdio test lists all fourteen tools through an MCP client.
 
 ### Tested hosts
 
 These counts describe the runs on 2026-11-30. Those builds listed ten or twelve tools.
-The current server lists thirteen, including `ask_concurrent`.
+The current server lists fourteen, including `ask_concurrent` and `world_check_anchors`.
 
 | Host | Protocol | Tools called / listed | Guides | Long searches |
 |---|---|---|---|---|
@@ -318,6 +332,7 @@ operations and prints JSON (ASCII only, so any console can read it):
 ```bash
 abacist --root ./worlds new "release"                    # {"world": "release-...@..."}
 abacist --root ./worlds record <handle> entries.json     # or "-" to read stdin
+abacist --root ./worlds check-anchors <handle> --base-dir ./sources
 abacist --root ./worlds ask <handle> migrated
 abacist --root ./worlds ask <handle> --when '[["entity.db.schema", "eq", 2]]'
 abacist --root ./worlds ask-concurrent <handle> migrated --max-ticks 3 --max-joint-steps 4096
