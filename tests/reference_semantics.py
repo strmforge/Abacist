@@ -45,17 +45,11 @@ witness also has no unknown hard constraint in its required scope and no rule-or
 Path-constraint evidence and rule conflicts include tick 0 and every state through the witness.
 Final constraints are evaluated only at the witness.
 
-Verdict of one run (a hypothesis world and an action path), three-valued: "excluded" when a hard
+Verdict of one run (a start state and an action path), three-valued: "excluded" when a hard
 path constraint is false in a state strictly before the first state whose values depend on rule
 order (a conflict at step 0 or in the rules after any step), or, with no such state at all, when
 a final hard constraint is false at the end; "pending" when there is such a state, or some hard
 constraint cannot be evaluated; "proven" otherwise. A plan's verdict is the verdict of its run.
-
-Probes. Each run of a surviving world is "matched" (no rule-order conflict, every observation
-true at its end), "undecided" (a conflict on it, or an observation that cannot be evaluated) or
-"excluded" (no conflict, some observation false). A world with no matched or undecided run is
-eliminated. A world with an undecided run is kept by every probe outcome; any other surviving
-world is kept by each outcome some matched run of it reads at its end.
 """
 from __future__ import annotations
 
@@ -434,36 +428,6 @@ def serial_witness_times(state: WorldState, goal: Any, actions: list[Any], rules
     return first, None
 
 
-def probe_outcomes(worlds: dict[str, WorldState], actions: list[Any], rules: list[Any], horizon: int,
-                   observed: list[Any], probe_ref: str, idle: str = "when_stuck", runs: dict[str, Any] | None = None
-                   ) -> tuple[set[str], set[str], dict[str, set[str]]]:
-    """(eliminated worlds, undecided worlds, {probe outcome: worlds it keeps}) as the module
-    docstring defines them; an outcome is spelled as `repr(value)`, or "<MISSING>". `runs` may
-    give `all_runs` of each world, computed once."""
-    eliminated, undecided, readings = set(), set(), {}
-    for hid, w in worlds.items():
-        reads, pending = set(), False
-        world_runs = runs[hid] if runs is not None else all_runs(w, actions, rules, horizon, idle)
-        for _, (states, conflict_depths) in world_runs.items():
-            obs = [p.evaluate(states[-1]) for p in observed]
-            if conflict_depths or "unknown" in obs:
-                pending = True
-            elif "false" not in obs:
-                ok, val = read(states[-1], location(probe_ref))
-                reads.add(repr(val) if ok else "<MISSING>")
-        if pending:
-            undecided.add(hid)
-        elif not reads:
-            eliminated.add(hid)
-        else:
-            readings[hid] = reads
-    rows: dict[str, set[str]] = {}
-    for hid, reads in readings.items():
-        for r in reads:
-            rows.setdefault(r, set()).add(hid)
-    return eliminated, undecided, {r: hids | undecided for r, hids in rows.items()}
-
-
 # ------------------------------------------------------------------ several actors per tick
 def _reads_of(action: Any) -> set[Field]:
     refs = set()
@@ -555,5 +519,5 @@ def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules
 
 __all__ = ["location", "read", "same", "propagate", "settle", "step", "verdict", "reachable", "all_paths",
            "replay", "replay_joint", "verdict_of", "path_is_acceptable", "run_verdict", "run_verdict_joint",
-           "any_conflict_within", "all_runs", "probe_outcomes", "interfere", "reachable_concurrent",
+           "any_conflict_within", "all_runs", "interfere", "reachable_concurrent",
            "concurrent_witness_times", "serial_witness_times"]

@@ -1057,8 +1057,8 @@ def simulate(
       - Missing/unknown predicates that prevented evaluating actions or constraints;
       - Branch budget truncation (if search space exceeded `max_branches`);
       - Whether any action pool is empty (only natural propagation possible).
-      - `memoize_states`: default `False` (preserves every distinct `actionPath`, required by
-        cross-hypothesis `optimize_policy`). When explicitly set `True`, deduplicates each depth
+      - `memoize_states`: default `False` (preserves every distinct `actionPath`). When
+        explicitly set `True`, deduplicates each depth
         frontier by `(canonical_signature, used_non_repeatable)` keeping the lowest-cost witness
         path (tie-broken lexicographically), setting `pathEnumerationComplete=False` and counting
         `memoHits`. Path-invariant status is part of that key, so a cheap branch that broke a
