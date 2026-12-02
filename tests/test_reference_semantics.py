@@ -303,7 +303,10 @@ class TestAgainstReference(unittest.TestCase):
             depth = rng.randint(1, 3)
             built = Built(w, acts, rules, cons, {"g": goal}, {}, [])
             r = reachable(built, goal, max_depth=depth, max_states=10 ** 6)
-            first, _, _ = ref.reachable(w, goal, acts, rules, cons, depth)
+            first, first_proven = ref.serial_witness_times(w, goal, acts, rules, cons, depth)
+            got_times = tuple((r["earliest"][tier] or {}).get("ticks") for tier in ("reachable", "proven"))
+            if got_times != (first, first_proven):
+                bad.append((case, "earliest route summaries", got_times, (first, first_proven)))
             if (r["answer"] in ("yes", "yes_if_facts")) != (first is not None):
                 bad.append((case, "answer", r["answer"], first))
             settled, start_conflicts = ref.settle(w, rules)
@@ -345,6 +348,28 @@ class TestAgainstReference(unittest.TestCase):
         self.assertGreater(yes, 25)
         self.assertGreater(flagged, 3)
         self.assertGreater(order_dependent, 20)
+
+    def test_action_blockers_match_exhaustive_reference_states(self):
+        from abacist.queries import reachable, reachable_concurrent
+        from abacist.world import Built
+
+        w = WorldState(vars={"status": 0, "limit": 1})
+        goal = Goal("done", "done", [P("done")])
+        actions = [
+            Action("advance", "advance", "operator", effects=[E("status", "set", 1)]),
+            Action("release", "release", "operator", [P("status", "eq_ref", "limit"), P("status", "eq", 0)],
+                   [E("done", "set", True)]),
+        ]
+        worlds = [states[-1] for n in range(2)
+                  for states, _ in ref.all_runs(w, actions, [], n, idle="never").values()]
+        expected = {p.describe(): {p.evaluate(s) for s in worlds} for p in actions[1].preconditions}
+        for query in (reachable, reachable_concurrent):
+            with self.subTest(query=query.__name__):
+                built = Built(w, actions, [], [], {"done": goal}, {}, [])
+                answer = query(built, goal)
+                rows = answer["preconditionBlockers"]["conditions"]
+                self.assertFalse(answer["search"]["truncated"])
+                self.assertEqual({row["precondition"]: set(row["outcomes"]) for row in rows}, expected)
 
 
 def _overwritten(before: WorldState, after: WorldState) -> set:

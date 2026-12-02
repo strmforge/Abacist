@@ -55,6 +55,8 @@ r["answer"]                              # "yes"
 [s["action"] for s in r["plan"]["steps"]]  # ["deploy_api", "migrate"]
 r["basis"]                               # "depends_on_reports"
 r["dependsOn"][0]["ref"]                 # "entity.api.max_schema" - the weakest fact
+r["earliest"]["proven"]["ticks"]         # 2
+r["earliest"]["proven"]["reported"]      # ["entity.api.max_schema"]
 ```
 
 More in [`examples/`](examples): a release migration, story threads with who-knows-what, and
@@ -117,6 +119,34 @@ rule could overwrite it. A field nobody recorded is flagged when a rule tests it
 something fills it later on the path; an `exists` or `missing` test always counts. A rule
 whose relation stayed inactive was never tested, so only that relation's `active` field
 matters. Values the rules actually produced are listed under `derived`.
+
+### Missing facts, blockers and earliest routes
+
+Both reachability queries put missing inputs relevant to this goal in `missingFacts`.
+The engine follows the goal and hard constraints back through actions and bound rules,
+including their preconditions and referenced inputs. Other gaps in the ledger are listed
+under `otherMissingFacts`. Each gap keeps its `neededBy` list. A goal-related gap may
+belong to one of several possible routes.
+
+For a negative or conditional answer, read `preconditionBlockers`. Its `conditions`
+name relevant actions that were never legal in the examined states and give the
+precondition outcomes the search saw while each action was still available. Counts can
+include `true` when several conditions prevented the action at different states. Examples
+give the tick, the values read, and their evidence and sources. A value produced during
+planning is marked `derived` with its last writer. The answer shows up to six conditions,
+prioritizing missing goal inputs and checks against recorded values, and reports any
+further rows in `omittedConditions`. When `searchTruncated` is true, the observations
+cover only the part searched. For a route whose hard constraints still need facts, also
+check `pendingHardFacts`.
+
+`earliest.reachable` and `earliest.proven` give the tick count, witness and evidence
+for each tier, or `null` when no witness was found. Each names the field holding its
+route (`planField`), or includes `actionsByTick`. The `reported` and `assumed` lists give
+the ledger references supporting that specific witness. Proof here means the route
+satisfies the model's hard constraints and passes without rule-order conflicts. It can
+still depend on a report or an assumption. Serial planning can continue beyond a
+conditional witness to look for proof. Its main plan is chosen by evidence and cost, so
+it can differ from the earliest witness. After truncation the counts apply to routes found.
 
 ### Concurrent planning
 

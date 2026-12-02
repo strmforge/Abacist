@@ -103,8 +103,8 @@ so with a `closed` entry and the search you did:
 ## 4. Ask
 
 - `ask_reachable(world, goal)`: answer, plan, `dependsOn` (weakest fact first), `basis`,
-  `missingFacts`, `contested`. `dependsOn` includes facts that propagation rules test;
-  values those rules actually produced are listed under `derived`.
+  `missingFacts`, `otherMissingFacts`, `contested`. `dependsOn` includes facts that
+  propagation rules test. Values those rules produced are listed under `derived`.
 - `ask_concurrent(world, goal)` reports earliest reachable `minTicks` and earliest proven
   `minProvenTicks` when different actors can act in the same tick. Read the actions grouped
   by tick in `plan.steps`, and check `fasterUnprovenPlan` for a faster route that still needs
@@ -117,6 +117,22 @@ so with a `closed` entry and the search you did:
 - `ask_what_if(world, changes, goals)`: what changes if some facts were different.
 - `check_constraints(world)`: what holds now.
 - `simulate(world, horizon)`: every course of events for a few steps.
+
+For either reachability query:
+
+- Check `missingFacts` for gaps in the goal, hard constraints and dependencies of actions
+  or rules feeding them. `otherMissingFacts` lists the remaining gaps. A missing fact
+  relevant to one route may be unnecessary on another.
+- Use `preconditionBlockers.conditions` on a negative or conditional answer. A listed action
+  was never legal in an examined state where it was still available. Read each condition's
+  `outcomes` and examples for the actual values, sources and evidence. Some conditions
+  can be true on their own while the action as a whole remains blocked. If `searchTruncated`
+  is true, describe only the part searched. `omittedConditions` counts further rows
+  beyond the displayed conditions. Check any `pendingHardFacts` on the plan as well.
+- Read `earliest.reachable` and `earliest.proven` separately. Each gives the ticks, a route
+  (`planField` or `actionsByTick`), and the `reported` and `assumed` references it uses.
+  A proven route can rely on either kind of fact. A `null` tier means no witness was found
+  within the search. With `search.truncated`, qualify any reported tick count accordingly.
 
 ### Long searches
 
@@ -145,8 +161,8 @@ and `--max-seconds` limits a foreground search.
 - `yes_if_facts`: not established. List `pendingHardFacts` as open questions.
 - `not_within_depth`: no plan within the searched depth. For `undetermined`, explain whether
   a budget cut the search short or rule-order conflicts left reachability unresolved.
-- `missingFacts` and `contested` are what to find out next. Look them up with your own tools
-  or ask the user; record the answer with its source, then ask again.
+- Start with `missingFacts` and the `contested` facts relevant to the question. Look them
+  up with your own tools or ask the user. Record what you found with its source and ask again.
 
 Abacist checks consistency, not modelling. If an action or rule is written wrongly, the answer
 follows the mistake. Keep models small and look at the plan before relying on it.

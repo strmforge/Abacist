@@ -179,8 +179,9 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
         "Can a goal be reached from the recorded facts, and how? `goal` is a goal id or "
         "{'when': [[ref, op, value], ...]}. The answer is yes / yes_if_facts / not_within_depth / no / "
         "undetermined, with the plan, the facts it rests on (weakest first) and its basis "
-        "(observed / depends_on_reports / depends_on_assumptions / hypothetical). Missing and contested "
-        "facts are listed: they are the questions to answer next." + WAIT_DOC))
+        "(observed / depends_on_reports / depends_on_assumptions / hypothetical). See missingFacts "
+        "for goal-related gaps, preconditionBlockers for observed blockers, and earliest for the "
+        "first goal and proven witnesses with their reported and assumed facts." + WAIT_DOC))
     async def ask_reachable(world: str, goal: str | dict[str, Any], max_depth: int = 6, max_states: int = 20_000,
                             require_proven: bool = False, without_actors: list[str] | None = None,
                             wait_seconds: float = 20) -> dict[str, Any]:
@@ -190,7 +191,8 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
     @server.tool(description=(
         "Find the earliest tick at which a goal can be reached when different actors can act together. "
         "`goal` is a goal id or {'when': [[ref, op, value], ...]}. Reports the earliest goal witness, "
-        "the earliest proven plan and its evidence, and any faster plan still needing checks. "
+        "the earliest proven plan, and any faster plan still needing checks. See earliest for "
+        "each witness's reported and assumed facts, and preconditionBlockers for observed blockers. "
         f"`max_joint_steps` limits legal combinations per state (1 to {MAX_JOINT_STEPS:,}). "
         "Truncated searches report minima among routes found." + WAIT_DOC))
     async def ask_concurrent(world: str, goal: str | dict[str, Any], max_ticks: int = 6, max_states: int = 20_000,

@@ -25,7 +25,7 @@ import itertools
 import json
 import math
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -1769,6 +1769,9 @@ def _step_write_conflicts(conflicts: list[dict[str, Any]], step: int) -> tuple[d
     return tuple({"step": step, **conflict} for conflict in conflicts)
 
 
+_BlockedActionObserver = Callable[[Sequence[str | None | dict[str, str]], list[dict[str, Any]]], None]
+
+
 def plan(
     initial_state: WorldState,
     goal: Goal,
@@ -1782,6 +1785,8 @@ def plan(
     memoize: bool = True,
     require_proven_hard_constraints: bool = False,
     idle: str = "never",
+    _find_earliest_proven: bool = False,
+    _observe_blocked: _BlockedActionObserver | None = None,
 ) -> dict[str, Any]:
     """Operator 6: Forward BFS Goal Planner + Explicit Structural & Leverage-Gap Diagnostics.
 
@@ -1865,6 +1870,7 @@ def plan(
             ],
         }
     init_conflicts = _step_write_conflicts(init_prop["writeConflicts"], 0)
+    init_plan: dict[str, Any] | None = None
     if goal.is_satisfied(init_prop["finalState"]) and (not require_hard_constraints or init_chk["hardConstraintsOk"]):
         init_plan = {
             "actionPath": [],
@@ -1878,7 +1884,9 @@ def plan(
             "writeConflicts": list(init_conflicts),
             "pendingReasons": ["unresolved_write_conflict"] if init_conflicts else [],
         }
-        if not (strict and (init_pending or init_conflicts)):
+        seek_proof = (_find_earliest_proven and require_hard_constraints and init_pending
+                      and not (init_path_pending or init_conflicts))
+        if not (strict and (init_pending or init_conflicts)) and not seek_proof:
             return {
                 "goalId": goal.id,
                 "initialOverwrites": init_prop["overwrittenRecordedValues"],
@@ -1901,33 +1909,33 @@ def plan(
                 "leverageGap": [],
                 "uncomputableOrBlockedReasons": [],
             }
-        # The goal already holds. Keep the empty plan pending and look for a proven plan.
-        initial_pending_plan: dict[str, Any] | None = init_plan
-    else:
-        initial_pending_plan = None
+        # The goal already holds. Keep the empty witness and look for a proven plan.
 
     # The search starts from step 0 (`settle_initial`), the state the goal and constraints
     # were just checked on and the state `simulate` starts from.
     start_state = init_prop["finalState"]
+    seeking_at_start = init_plan is not None and not strict
     queue: deque[tuple[WorldState, list[str | None], list[str], set[str], float, tuple[str, ...],
-                       tuple[dict[str, Any], ...]]] = deque([
-        (start_state.clone(), [], [], set(), 0.0, init_path_pending, init_conflicts)
+                       tuple[dict[str, Any], ...], bool]] = deque([
+        (start_state.clone(), [], [], set(), 0.0, init_path_pending, init_conflicts, seeking_at_start)
     ])
 
     def _memo_key(sig: str, used_ids: set[str], path_pending: tuple[str, ...],
-                  conflicted: bool = False) -> tuple[Any, ...]:
+                  conflicted: bool, seeking_proof: bool) -> tuple[Any, ...]:
         # A cheaper path with pending path-invariant facts must not hide a dearer path to the
         # same state whose invariants are proven, so the pending set is part of the key. It is
         # always empty when no `scope="path"` constraint exists, so memoisation of existing
         # problems is unchanged. Likewise a path through a rule-order conflict must not hide
         # one without.
-        return (sig, frozenset(used_ids), frozenset(path_pending), conflicted)
+        # A continuation past an accepted, conditional witness only contributes proven plans.
+        return (sig, frozenset(used_ids), frozenset(path_pending), conflicted, seeking_proof)
 
     best_cost_seen: dict[tuple[Any, ...], float] = {
-        _memo_key(start_state.canonical_signature(), set(), init_path_pending, bool(init_conflicts)): 0.0
+        _memo_key(start_state.canonical_signature(), set(), init_path_pending, bool(init_conflicts), seeking_at_start): 0.0
     }
-    found_plans: list[dict[str, Any]] = []
-    pending_plans: list[dict[str, Any]] = [initial_pending_plan] if initial_pending_plan else []
+    found_plans: list[dict[str, Any]] = [init_plan] if seeking_at_start else []
+    pending_plans: list[dict[str, Any]] = [init_plan] if init_plan and strict else []
+    first_proven_depth: int | None = None
     expanded = 0
     memo_hits = 0
     truncated = False
@@ -1937,11 +1945,14 @@ def plan(
 
     while queue:
         _checkpoint()
-        cur_state, path_ids, path_labels, used, cost, path_pending, path_conflicts = queue.popleft()
-        if len(path_ids) >= max_depth:
+        cur_state, path_ids, path_labels, used, cost, path_pending, path_conflicts, seeking_proof = queue.popleft()
+        if len(path_ids) >= max_depth or (seeking_proof and first_proven_depth is not None
+                                          and len(path_ids) >= first_proven_depth):
             continue
 
         enum_res = enumerate_actions(cur_state, actions, constraints, used_non_repeatable=used)
+        if _observe_blocked is not None:
+            _observe_blocked(path_ids, enum_res["blockedActions"])
         for b in enum_res["blockedActions"]:
             if b["reason"] == "precondition_unknown_missing_state":
                 unknown_blockers.add(f"Action `{b['actionId']}` is missing state fields {b['unknownPreconditions']}")
@@ -1961,6 +1972,7 @@ def plan(
             new_path = path_ids + [act.id if act is not None else None]
             new_labels = path_labels + [act.label if act is not None else "<idle>"]
             new_cost = round(cost + (act.cost if act is not None else 0.0), 4)
+            next_seeks_proof = seeking_proof
             inv_violated, inv_unknown = _path_invariant_status(chk, constraints)
             new_path_pending = tuple(sorted(set(path_pending) | set(inv_unknown)))
 
@@ -1992,19 +2004,31 @@ def plan(
                         # Keep searching past an unproven goal state: a later action may
                         # establish the missing facts and yield a proven plan.
                         pending_plans.append(plan_rec)
-                    else:
+                    elif plan_rec["hardConstraintsProvenOk"]:
                         found_plans.append(plan_rec)
+                        if first_proven_depth is None:
+                            first_proven_depth = len(new_path)
                         continue
+                    else:
+                        if not seeking_proof:
+                            found_plans.append(plan_rec)
+                        if not _find_earliest_proven or not require_hard_constraints:
+                            continue
+                        next_seeks_proof = True
                 else:
                     for v in chk["violated"]:
                         if v["severity"] == "hard":
                             hard_constraint_rejections.add(f"Path {new_path} meets the goal but violates hard constraint `{v['constraintId']}`")
 
+            if next_seeks_proof and (new_path_pending or new_conflicts or first_proven_depth is not None
+                                     or len(new_path) >= max_depth):
+                continue
             new_used = set(used)
             if act is not None and not act.repeatable:
                 new_used.add(act.id)
             if memoize:
-                memo_key = _memo_key(nxt.canonical_signature(), new_used, new_path_pending, bool(new_conflicts))
+                memo_key = _memo_key(nxt.canonical_signature(), new_used, new_path_pending,
+                                     bool(new_conflicts), next_seeks_proof)
                 prev_cost = best_cost_seen.get(memo_key)
                 if prev_cost is not None and new_cost >= prev_cost:
                     memo_hits += 1
@@ -2018,7 +2042,8 @@ def plan(
                     truncated = True
                     continue
             expanded += 1
-            queue.append((nxt, new_path, new_labels, new_used, new_cost, new_path_pending, new_conflicts))
+            queue.append((nxt, new_path, new_labels, new_used, new_cost, new_path_pending, new_conflicts,
+                          next_seeks_proof))
 
     found_plans.sort(key=lambda p: (len(p["actionPath"]), p["totalCost"], _path_sort_key(p["actionPath"])))
     pending_plans.sort(key=lambda p: (len(p["actionPath"]), p["totalCost"], _path_sort_key(p["actionPath"])))
@@ -2126,7 +2151,7 @@ def plan(
             else "pending_rule_order"
         ),
         "dependsOnRuleOrder": not has_conflict_free_plan if found_plans else order_dependent_search,
-        "alreadySatisfied": False,
+        "alreadySatisfied": seeking_at_start,
         "planCount": len(found_plans),
         "plans": found_plans,
         "pendingPlans": pending_plans,

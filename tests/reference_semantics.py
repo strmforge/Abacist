@@ -419,6 +419,21 @@ def all_runs(state: WorldState, actions: list[Any], rules: list[Any], horizon: i
     return {p: replay(state, list(p), actions, rules) for p in all_paths(state, actions, rules, horizon, idle)}
 
 
+def serial_witness_times(state: WorldState, goal: Any, actions: list[Any], rules: list[Any],
+                         constraints: list[Constraint], depth: int) -> tuple[int | None, int | None]:
+    """Check every legal path of the first eligible length and later lengths for proof."""
+    first, paths, _ = reachable(state, goal, actions, rules, constraints, depth)
+    if first is None:
+        return None, None
+    if any(run_verdict(state, list(p), actions, rules, constraints) == "proven" for p in paths):
+        return first, first
+    for length in range(first + 1, depth + 1):
+        for states, conflicts in all_runs(state, actions, rules, length, idle="never").values():
+            if goal.is_satisfied(states[-1]) and verdict_of((states, conflicts), constraints) == "proven":
+                return first, length
+    return first, None
+
+
 def probe_outcomes(worlds: dict[str, WorldState], actions: list[Any], rules: list[Any], horizon: int,
                    observed: list[Any], probe_ref: str, idle: str = "when_stuck", runs: dict[str, Any] | None = None
                    ) -> tuple[set[str], set[str], dict[str, set[str]]]:
@@ -541,4 +556,4 @@ def reachable_concurrent(state: WorldState, goal: Any, actions: list[Any], rules
 __all__ = ["location", "read", "same", "propagate", "settle", "step", "verdict", "reachable", "all_paths",
            "replay", "replay_joint", "verdict_of", "path_is_acceptable", "run_verdict", "run_verdict_joint",
            "any_conflict_within", "all_runs", "probe_outcomes", "interfere", "reachable_concurrent",
-           "concurrent_witness_times"]
+           "concurrent_witness_times", "serial_witness_times"]

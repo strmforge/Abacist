@@ -28,6 +28,7 @@ from .core import (
     Goal,
     PropagationRule,
     WorldState,
+    _BlockedActionObserver,
     _canonical_json_default,
     _checkpoint,
     _accumulation_commutes,
@@ -302,6 +303,7 @@ def plan_concurrent(
     max_states: int = 4096,
     max_joint_steps: int = 4096,
     max_hops: int = 4,
+    _observe_blocked: _BlockedActionObserver | None = None,
 ) -> dict[str, Any]:
     """Fewest-ticks plans when actors may act in the same tick.
 
@@ -390,6 +392,8 @@ def plan_concurrent(
             continue
         js = enumerate_joint_steps(st, actions, constraints, used_non_repeatable=used,
                                    allow_idle=allow_idle, max_joint_steps=max_joint_steps)
+        if _observe_blocked is not None:
+            _observe_blocked(path, js["blockedActions"])
         joint_truncated |= js["truncated"]
         choices: list[tuple[Action, ...]] = list(js["jointSteps"])
         if allow_wait_tick:

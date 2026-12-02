@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Reachability answers now put goal-related gaps in `missingFacts` and the remaining gaps
+  in `otherMissingFacts`. Consumers that need the former broad list should read both fields.
+  The scan follows concrete rule bindings and includes missing inputs used by reference
+  effects.
+- Negative and conditional reachability answers report `preconditionBlockers` from the
+  states the search examined. Entries identify the action, condition, observed outcomes
+  and example values with their evidence. Truncated searches mark the limited coverage.
+- Serial and concurrent queries add `earliest.reachable` and `earliest.proven`. Each
+  identifies its witness and lists its `reported` and `assumed` dependencies next to the
+  tick count. Serial queries now look past conditional witnesses for an earliest proof.
+
 ## 0.1.0 (2026-12-02)
 
 ### Ledger behavior

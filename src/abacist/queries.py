@@ -22,8 +22,9 @@ conflicted steps or branches) so a caller can refuse to rely on it.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable
-from dataclasses import replace
+from collections import Counter
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from .concurrent import _apply_joint_actions, plan_concurrent, simulate_concurrent
@@ -32,11 +33,14 @@ from .core import (
     Constraint,
     Goal,
     StatePredicate,
+    WorldState,
     _path_sort_key,
     _bind_effect,
     _checkpoint,
     _bind_predicate,
     _diff_states,
+    _ref_location,
+    _resolve_ref,
     check,
     plan,
     propagate,
@@ -64,24 +68,14 @@ def _action_reads(a: Action) -> list[str]:
         refs += _pred_reads(p)
     for e in a.effects:
         if e.op in ("add", "add_ref", "max_ref"):
-            refs.append(norm_ref(e.ref))          # the new value depends on the old one
+            refs.append(_write_location(e.ref))  # the new value depends on the old one
         if e.op in ("set_ref", "add_ref", "max_ref"):
             refs.append(norm_ref(str(e.value)))
     return refs
 
 
-def _written_anywhere(built: Built) -> tuple[set[str], set[str]]:
-    """Refs some action writes, and entity attrs some propagation rule writes (any entity)."""
-    refs = {norm_ref(e.ref) for a in built.actions for e in a.effects}
-    rule_attrs = set()
-    for r in built.rules:
-        for e in r.effects:
-            parts = e.ref.split(".", 2)
-            if parts[0] == "entity" and len(parts) == 3:
-                rule_attrs.add(parts[2])
-            else:
-                refs.add(norm_ref(e.ref))
-    return refs, rule_attrs
+def _write_location(ref: str) -> str:
+    return norm_ref(_ref_location(ref, write=True))
 
 
 def _describe_support(built: Built, ref: str, absent_ops: set[str]) -> dict[str, Any]:
@@ -124,22 +118,24 @@ def _rule_bindings(built: Built) -> list[dict[str, Any]]:
             writes = []
             for e in rule.effects:
                 be = _bind_effect(e, rel.source, rel.target, rel.id)
-                writes.append(norm_ref(be.ref))
+                writes.append(_write_location(be.ref))
                 if be.op in ("add", "add_ref", "max_ref"):
-                    reads.append((norm_ref(be.ref), None))
+                    reads.append((_write_location(be.ref), None))
                 if be.op in ("set_ref", "add_ref", "max_ref"):
                     reads.append((norm_ref(str(be.value)), None))
             out.append({"rule": rule.id, "relation": rel.id, "reads": reads, "writes": writes})
     return out
 
 
-def _relevant_rules(built: Built, read_refs: set[str]) -> list[dict[str, Any]]:
+def _relevant_rules(built: Built, read_refs: set[str], bindings: list[dict[str, Any]] | None = None
+                    ) -> list[dict[str, Any]]:
     """Rule bindings that can write anything in `read_refs`, closed under chaining.
 
     A binding counts whether or not it fired: a rule that did not fire may have been held
     back by a fact, and that fact matters just as much.
     """
-    bindings = _rule_bindings(built)
+    if bindings is None:
+        bindings = _rule_bindings(built)
     wanted = set(read_refs)
     chosen: list[dict[str, Any]] = []
     changed = True
@@ -241,14 +237,15 @@ def _finish_facts(built: Built, order: list[str], absent_ops: dict[str, set[str]
     return facts
 
 
-def path_support(built: Built, path: list[str], goal: Goal, constraints: list[Constraint]) -> dict[str, Any]:
+def path_support(built: Built, path: Sequence[str | None], goal: Goal,
+                 constraints: list[Constraint]) -> dict[str, Any]:
     """Facts from the starting state that a path's outcome depends on, weakest first.
 
     This includes facts read by propagation rules that can affect anything the path, the goal
     or a hard constraint reads (whether or not the rule fired), so the basis is never stronger
     than the weakest of them. Values produced by rules are listed under `derived`.
     """
-    return _path_support_by_tick(built, [(aid,) for aid in path], goal, constraints)
+    return _path_support_by_tick(built, [(aid,) if aid is not None else () for aid in path], goal, constraints)
 
 
 def _path_support_by_tick(built: Built, ticks: list[Iterable[str]], goal: Goal,
@@ -322,7 +319,7 @@ def _path_support_by_tick(built: Built, ticks: list[Iterable[str]], goal: Goal,
                     note(r, p.op)
             for r in _action_reads(action):
                 note(r)
-        written.update(norm_ref(e.ref) for action in actions for e in action.effects)
+        written.update(_write_location(e.ref) for action in actions for e in action.effects)
         mid = _apply_joint_actions(state, actions)
         prop = propagate(mid, built.rules)
         note_rule_reads(prop, mid)   # rules see the state after all of this tick's actions
@@ -384,35 +381,42 @@ def basis_of(facts: list[dict[str, Any]]) -> str:
 
 
 def missing_facts(built: Built, goal: Goal | None = None) -> list[dict[str, Any]]:
-    """Fields that actions, goals or hard constraints test, that nobody has recorded and
-    nothing in the world can produce. These are the questions to go and answer."""
+    """Missing inputs across the world, optionally checking only one goal's own conditions."""
+    goals = built.goals.values() if goal is None else [goal]
+    return _missing_inputs(built, goals, built.actions, _rule_bindings(built))
+
+
+def _missing_inputs(built: Built, goals: Iterable[Goal], actions: list[Action],
+                    bindings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     present = set(built.support)
     contested = {c["ref"]: c for c in built.contested}
-    writes, rule_attrs = _written_anywhere(built)
-    needed: dict[str, list[str]] = {}
+    writes = {_write_location(e.ref) for a in actions for e in a.effects}
+    writes.update(ref for b in bindings for ref in b["writes"])
+    needed: dict[str, set[str]] = {}
 
-    def need(p: StatePredicate, who: str) -> None:
-        if p.op in ("exists", "missing"):
-            return
-        for r in _pred_reads(p):
-            if r in present or r == "clock.tick" or r in writes:
+    def need(refs: Iterable[str], who: str) -> None:
+        for ref in refs:
+            if ref in present or ref in writes or ref == "clock.tick":
                 continue
-            if r.startswith("entity.") and r.split(".", 2)[-1] in rule_attrs:
+            if ref not in contested and _is_structure(built, ref):
                 continue
-            needed.setdefault(r, [])
-            if who not in needed[r]:
-                needed[r].append(who)
+            needed.setdefault(ref, set()).add(who)
 
-    for a in built.actions:
-        for p in a.preconditions:
-            need(p, f"action:{a.id}")
+    def need_conditions(predicates: Iterable[StatePredicate], who: str) -> None:
+        for p in predicates:
+            if p.op not in ("exists", "missing"):
+                need(_pred_reads(p), who)
+
+    for a in actions:
+        need_conditions(a.preconditions, f"action:{a.id}")
+        need((norm_ref(str(e.value)) for e in a.effects if e.op.endswith("_ref")), f"action:{a.id}")
+    for b in bindings:
+        need((r for r, op in b["reads"] if op not in ("exists", "missing")), f"rule:{b['rule']}@{b['relation']}")
     for c in built.constraints:
         if c.severity == "hard":
-            for p in c.conditions:
-                need(p, f"constraint:{c.id}")
-    for g in ([goal] if goal else list(built.goals.values())):
-        for p in g.conditions:
-            need(p, f"goal:{g.id}")
+            need_conditions(c.conditions, f"constraint:{c.id}")
+    for g in goals:
+        need_conditions(g.conditions, f"goal:{g.id}")
     out = []
     for r in sorted(needed):
         row: dict[str, Any] = {"ref": r, "neededBy": sorted(needed[r])}
@@ -420,6 +424,162 @@ def missing_facts(built: Built, goal: Goal | None = None) -> list[dict[str, Any]
             row["contested"] = contested[r]["claims"]
         out.append(row)
     return out
+
+
+def _goal_dependencies(built: Built, goal: Goal, actions: list[Action],
+                       bindings: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    """Walk back from the goal and hard constraints through actions and bound rules."""
+    producers: dict[str, list[tuple[list[str], str | None]]] = {}
+    for a in actions:
+        writer = (_action_reads(a), a.id)
+        for ref in {_write_location(e.ref) for e in a.effects}:
+            producers.setdefault(ref, []).append(writer)
+    for b in bindings:
+        writer = ([r for r, _ in b["reads"]], None)
+        for ref in set(b["writes"]):
+            producers.setdefault(ref, []).append(writer)
+
+    refs: set[str] = set()
+    relevant_actions: set[str] = set()
+    conditions = goal.conditions + [p for c in built.constraints if c.severity == "hard" for p in c.conditions]
+    pending = [r for p in conditions for r in _pred_reads(p)]
+    while pending:
+        ref = pending.pop()
+        if ref in refs:
+            continue
+        refs.add(ref)
+        for reads, action in producers.get(ref, ()):
+            pending.extend(reads)
+            if action is not None:
+                relevant_actions.add(action)
+    return refs, relevant_actions
+
+
+_SearchPath = Sequence[str | None | dict[str, str]]
+
+
+@dataclass
+class _FailureSample:
+    path: _SearchPath
+    count: int = 1
+
+
+class _PreconditionBlockers:
+    """Collect actual enumeration results, keeping one example per false/unknown outcome."""
+
+    def __init__(self, actions: list[Action], relevant: set[str]):
+        self.actions = {a.id: a for a in actions if a.id in relevant and a.preconditions}
+        self.evaluations: Counter[str] = Counter()
+        self.failures: dict[str, dict[str, dict[str, _FailureSample]]] = {}
+
+    def observe(self, path: _SearchPath, blocked: list[dict[str, Any]]) -> None:
+        if not self.actions:
+            return
+        still_blocked = set()
+        for row in blocked:
+            aid = row["actionId"]
+            if aid not in self.actions:
+                continue
+            still_blocked.add(aid)
+            if row["reason"] == "already_used_non_repeatable":
+                continue
+            self.evaluations[aid] += 1
+            failures = self.failures.setdefault(aid, {})
+            for status, key in (("false", "failedPreconditions"), ("unknown", "unknownPreconditions")):
+                for condition in set(row[key]):
+                    by_status = failures.setdefault(condition, {})
+                    if status in by_status:
+                        by_status[status].count += 1
+                    else:
+                        by_status[status] = _FailureSample(path)
+        for aid in self.actions.keys() - still_blocked:
+            del self.actions[aid]  # the action was legal in at least one examined state
+            self.failures.pop(aid, None)
+
+    def describe(self, built: Built, bindings: list[dict[str, Any]], findings: dict[str, Any],
+                 truncated: bool) -> dict[str, Any]:
+        missing = {f["ref"] for f in findings.get("missingFacts", [])}
+        writes = {(b["rule"], b["relation"]): b["writes"] for b in bindings}
+        written = {_write_location(e.ref) for a in built.actions for e in a.effects}
+        written.update(ref for refs in writes.values() for ref in refs)
+        action_order = {a.id: i for i, a in enumerate(built.actions)}
+        rows = []
+        for aid, failures in self.failures.items():
+            predicates = {p.describe(): p for p in self.actions[aid].preconditions}
+            permanent = [p for p, counts in failures.items()
+                         if sum(sample.count for sample in counts.values()) == self.evaluations[aid]]
+            for desc in permanent or failures:
+                predicate = predicates[desc]
+                refs = set(_pred_reads(predicate))
+                recorded = refs & built.support.keys()
+                priority = (not (refs & missing), not (recorded - written), not recorded, action_order[aid], desc)
+                rows.append((priority, aid, predicate, failures[desc]))
+        rows.sort(key=lambda row: row[0])
+        limit = 6
+        details = []
+        by_id = {a.id: a for a in built.actions}
+        replayed: dict[tuple[tuple[str, ...], ...], tuple[WorldState, dict[str, str]]] = {}
+        for _, aid, predicate, failed in rows[:limit]:
+            outcomes = {status: failed[status].count for status in sorted(failed)}
+            n_true = self.evaluations[aid] - sum(outcomes.values())
+            if n_true:
+                outcomes["true"] = n_true
+            examples = []
+            for status in sorted(failed):
+                ticks = tuple(tuple(sorted(step.values())) if isinstance(step, dict) else (step,) if step else ()
+                              for step in failed[status].path)
+                if ticks not in replayed:
+                    replayed[ticks] = _blocker_state(built, ticks, by_id, writes)
+                state, writers = replayed[ticks]
+                examples.append({"status": status, "afterTicks": len(ticks),
+                                 "facts": _blocker_facts(built, predicate, state, writers)})
+            details.append({"action": aid, "precondition": predicate.describe(), "outcomes": outcomes,
+                            "examples": examples})
+        out = {"searchTruncated": truncated, "conditions": details}
+        if len(rows) > limit:
+            out["omittedConditions"] = len(rows) - limit
+        return out
+
+
+def _blocker_state(built: Built, ticks: tuple[tuple[str, ...], ...], by_id: dict[str, Action],
+                   rule_writes: dict[tuple[str, str], list[str]]) -> tuple[WorldState, dict[str, str]]:
+    """Replay a sampled search path and track the last writer of each field."""
+    writers: dict[str, str] = {}
+
+    def record_rules(prop: dict[str, Any]) -> WorldState:
+        for event in prop["events"]:
+            rule, relation = event["ruleId"], event["relationId"]
+            for ref in rule_writes[(rule, relation)]:
+                writers[ref] = f"rule:{rule}@{relation}"
+        return prop["finalState"]
+
+    state = record_rules(settle_initial(built.state, built.rules))
+    for tick in ticks:
+        _checkpoint()
+        actions = tuple(sorted((by_id[aid] for aid in tick), key=lambda a: (a.actor, a.id)))
+        for action in actions:
+            for effect in action.effects:
+                writers[_write_location(effect.ref)] = f"action:{action.id}"
+        state = record_rules(propagate(_apply_joint_actions(state, actions), built.rules))
+    return state, writers
+
+
+def _blocker_facts(built: Built, predicate: StatePredicate, state: WorldState,
+                   writers: dict[str, str]) -> list[dict[str, Any]]:
+    facts = []
+    for ref in _pred_reads(predicate):
+        present, value = _resolve_ref(state, ref)
+        if ref in writers:
+            fact = {"ref": ref, "value": value, "evidence": "derived", "producedBy": writers[ref]}
+        elif present and ref not in built.support:
+            fact = {"ref": ref, "value": value, "evidence": "model"}
+        else:
+            fact = {**_describe_support(built, ref, set()), "value": value}
+            fact.pop("note", None)
+        facts.append(fact)
+        if not present or value is None:
+            break  # a reference comparison doesn't read its right operand if the left is unknown
+    return facts
 
 
 # ---------------------------------------------------------------- questions
@@ -438,19 +598,37 @@ def resolve_goal(built: Built, goal: str | dict[str, Any] | Goal) -> Goal:
     return Goal(goal.get("id", "ad-hoc"), goal.get("label", "ad-hoc goal"), preds)
 
 
-def _question_findings(built: Built, goal: Goal, actions: list[Action]) -> dict[str, Any]:
-    missing = missing_facts(replace(built, actions=actions), goal)
+def _question_findings(built: Built, goal: Goal, actions: list[Action], bindings: list[dict[str, Any]],
+                       goal_refs: set[str]) -> dict[str, Any]:
+    goals = [goal, *(g for g in built.goals.values() if g.id != goal.id)]
+    missing = _missing_inputs(built, goals, actions, bindings)
     relevant = {r for p in goal.conditions for r in _pred_reads(p)}
     relevant |= {r for a in actions for r in _action_reads(a)}
     relevant |= {r for c in built.constraints if c.severity == "hard" for p in c.conditions for r in _pred_reads(p)}
-    relevant |= {r for b in _relevant_rules(built, relevant) for r, _ in b["reads"]}
+    relevant |= {r for b in _relevant_rules(built, relevant, bindings) for r, _ in b["reads"]}
     contested = [c for c in built.contested if c["ref"] in relevant]
     out = {}
-    if missing:
-        out["missingFacts"] = missing
+    for key, in_scope in (("missingFacts", True), ("otherMissingFacts", False)):
+        rows = [row for row in missing if (row["ref"] in goal_refs) == in_scope]
+        if rows:
+            out[key] = rows
     if contested:
         out["contested"] = contested
     return out
+
+
+def _earliest_route(ticks: int, basis: str, facts: list[dict[str, Any]], rule_order: bool,
+                    **witness: Any) -> dict[str, Any]:
+    return {
+        "ticks": ticks, **witness, "basis": basis,
+        "reported": [f["ref"] for f in facts if f["evidence"] == "reported"],
+        "assumed": [f["ref"] for f in facts if f["evidence"] == "assumed"],
+        "dependsOnRuleOrder": rule_order,
+    }
+
+
+def _show_blockers(out: dict[str, Any]) -> bool:
+    return out["answer"] != "yes" or out["dependsOnRuleOrder"]
 
 
 def reachable(
@@ -465,21 +643,56 @@ def reachable(
 ) -> dict[str, Any]:
     """Can the goal be reached from the recorded state, how, and on what evidence?"""
     g = resolve_goal(built, goal)
-    acts = [a for a in built.actions if a.actor not in set(without_actors)]
+    excluded = set(without_actors)
+    acts = [a for a in built.actions if a.actor not in excluded]
+    bindings = _rule_bindings(built)
+    goal_refs, goal_actions = _goal_dependencies(built, g, acts, bindings)
+    blockers = _PreconditionBlockers(acts, goal_actions)
     res = plan(built.state, g, acts, built.rules, built.constraints, max_depth=max_depth,
-               max_states=max_states, require_proven_hard_constraints=require_proven)
+               max_states=max_states, require_proven_hard_constraints=require_proven,
+               _find_earliest_proven=True, _observe_blocked=blockers.observe)
     status = res.get("reachabilityStatus", "proven" if res["reachable"] else "unreachable")
     # The plan shown decides the answer. Preferred: no rule-order conflict on its path (it works
     # whatever order the rules run in), then every hard fact recorded, then the cheapest.
     plans = sorted(res["plans"], key=lambda p: (bool(p.get("writeConflicts")), bool(p.get("pendingHardPredicates")),
                                                 p["totalCost"], len(p["actionPath"]),
                                                 _path_sort_key(p["actionPath"])))
+    supports: dict[tuple[str | None, ...], dict[str, Any]] = {}
+
+    def support(witness: dict[str, Any]) -> dict[str, Any]:
+        path = tuple(witness["actionPath"])
+        if path not in supports:
+            supports[path] = path_support(built, path, g, built.constraints)
+        return supports[path]
+
+    # Core plans are sorted by length, cost and path. Prefer a proof among equal-length witnesses.
+    proven = next((p for p in res["plans"] if p["hardConstraintsProvenOk"]), None)
+    fastest = min(res["plans"][:1] + res["pendingPlans"][:1],
+                  key=lambda p: (len(p["actionPath"]), p["totalCost"], _path_sort_key(p["actionPath"])), default=None)
+    if proven is not None and (fastest is None or len(proven["actionPath"]) == len(fastest["actionPath"])):
+        fastest = proven
+
+    def earliest(witness: dict[str, Any] | None) -> dict[str, Any] | None:
+        if witness is None:
+            return None
+        evidence = support(witness)
+        path = witness["actionPath"]
+        if plans and path == plans[0]["actionPath"]:
+            route: dict[str, Any] = {"planField": "plan"}
+        else:
+            route = {"actionsByTick": [[a] if a is not None else [] for a in path]}
+            if witness["pendingHardPredicates"]:
+                route["pendingHardFacts"] = witness["pendingHardPredicates"]
+        return _earliest_route(len(path), evidence["basis"], evidence["facts"],
+                               bool(witness["writeConflicts"]), **route)
+
     out: dict[str, Any] = {
         "goal": {"id": g.id, "label": g.label, "when": [p.describe() for p in g.conditions]},
         "answer": ANSWER.get(status, status),
         "dependsOnRuleOrder": res["dependsOnRuleOrder"],
         "search": {"maxDepth": max_depth, "statesExpanded": res.get("statesExpanded", 0),
-                   "truncated": bool(res.get("truncated")), "withoutActors": sorted(set(without_actors))},
+                   "truncated": bool(res.get("truncated")), "withoutActors": sorted(excluded)},
+        "earliest": {"reachable": earliest(fastest), "proven": earliest(proven)},
     }
     if res.get("writeConflictSteps"):
         out["search"]["writeConflictSteps"] = res["writeConflictSteps"]
@@ -498,7 +711,7 @@ def reachable(
             "pendingHardFacts": best.get("pendingHardPredicates", []),
         }
         out["otherPlans"] = [[s for s in p["actionPath"]] for p in plans[1:1 + alternatives]]
-        sup = path_support(built, best["actionPath"], g, built.constraints)
+        sup = support(best)
         out["basis"] = sup["basis"]
         out["dependsOn"] = sup["facts"]
         if "derived" in sup:
@@ -520,7 +733,10 @@ def reachable(
             if "derived" in cf:
                 out["derived"] = cf["derived"]
             out["gaps"]["startViolates"] = [c.id for c in broken]
-    out.update(_question_findings(built, g, acts))
+    findings = _question_findings(built, g, acts, bindings, goal_refs)
+    out.update(findings)
+    if _show_blockers(out):
+        out["preconditionBlockers"] = blockers.describe(built, bindings, findings, out["search"]["truncated"])
     if out["answer"] == "not_within_depth":
         out.setdefault("notes", []).append(f"no plan within max_depth={max_depth}; deeper plans were not searched")
     if not plans and res.get("writeConflictSteps"):
@@ -565,8 +781,11 @@ def reachable_concurrent(
     g = resolve_goal(built, goal)
     excluded = set(without_actors)
     acts = [a for a in built.actions if a.actor not in excluded]
+    bindings = _rule_bindings(built)
+    goal_refs, goal_actions = _goal_dependencies(built, g, acts, bindings)
+    blockers = _PreconditionBlockers(acts, goal_actions)
     res = plan_concurrent(built.state, g, acts, built.rules, built.constraints, max_ticks=max_ticks,
-                          max_states=max_states, max_joint_steps=max_joint_steps)
+                          max_states=max_states, max_joint_steps=max_joint_steps, _observe_blocked=blockers.observe)
     status = res["reachabilityStatus"]
     out: dict[str, Any] = {
         "goal": {"id": g.id, "label": g.label, "when": [p.describe() for p in g.conditions]},
@@ -581,6 +800,7 @@ def reachable_concurrent(
                    "stateBudgetTruncated": res["stateBudgetTruncated"],
                    "jointStepEnumerationTruncated": res["jointStepEnumerationTruncated"],
                    "withoutActors": sorted(excluded)},
+        "earliest": {"reachable": None, "proven": None},
     }
     notes = []
     if res["writeConflictSteps"]:
@@ -595,9 +815,22 @@ def reachable_concurrent(
         out["answer"] = "yes_if_facts" if out["plan"]["pendingHardFacts"] else "yes"
         if "planWriteConflicts" in out:
             notes.append(_PLAN_CONFLICT_NOTE)
+        fastest_evidence = evidence
+        fastest_field = "plan"
         if res["provenReachable"] and res["minTicks"] < res["minProvenTicks"]:
-            route, evidence = _describe_concurrent_plan(built, g, fastest, by_id)
-            out["fasterUnprovenPlan"] = {**route, **evidence}
+            route, fastest_evidence = _describe_concurrent_plan(built, g, fastest, by_id)
+            out["fasterUnprovenPlan"] = {**route, **fastest_evidence}
+            fastest_field = "fasterUnprovenPlan"
+        else:
+            fastest = best
+
+        def earliest(witness: dict[str, Any], support: dict[str, Any], field: str) -> dict[str, Any]:
+            return _earliest_route(len(witness["jointPath"]), support["basis"], support["dependsOn"],
+                                   support["dependsOnRuleOrder"], planField=field)
+
+        out["earliest"]["reachable"] = earliest(fastest, fastest_evidence, fastest_field)
+        if res["provenReachable"]:
+            out["earliest"]["proven"] = earliest(best, evidence, "plan")
     else:
         out["gaps"] = {"codes": res["failureReasonCodes"]}
         if "hard_constraint_conflict" in res["failureReasonCodes"]:
@@ -618,7 +851,10 @@ def reachable_concurrent(
             notes.append(_SEARCH_CONFLICT_NOTE)
     if res["truncated"]:
         notes.append("the search budget was exhausted, so tick counts describe only the routes found")
-    out.update(_question_findings(built, g, acts))
+    findings = _question_findings(built, g, acts, bindings, goal_refs)
+    out.update(findings)
+    if _show_blockers(out):
+        out["preconditionBlockers"] = blockers.describe(built, bindings, findings, res["truncated"])
     start = _start_findings(res["initialOverwrites"], res["initialWriteConflicts"])
     out.update(start)
     notes.extend(_START_NOTES[key] for key in start)
@@ -636,9 +872,11 @@ def without_actor(built: Built, goal: str | dict[str, Any] | Goal, actor: str, *
         "goal": with_all["goal"],
         "actor": actor,
         "withActor": {k: with_all.get(k) for k in ("answer", "basis", "plan", "dependsOnRuleOrder",
-                                                   "planWriteConflicts")},
+                                                   "planWriteConflicts")}
+        | {k: with_all[k] for k in ("preconditionBlockers",) if k in with_all},
         "withoutActor": {k: without.get(k) for k in ("answer", "basis", "plan", "gaps", "dependsOnRuleOrder",
-                                                     "planWriteConflicts")},
+                                                     "planWriteConflicts")}
+        | {k: without[k] for k in ("preconditionBlockers",) if k in without},
         "independentOfActor": without["answer"] == "yes",
         "dependsOnRuleOrder": bool(with_all["dependsOnRuleOrder"] or without["dependsOnRuleOrder"]),
         **_start_findings(with_all.get("startOverwrites"), with_all.get("startWriteConflicts")),
@@ -719,8 +957,10 @@ def what_if(entries: list[dict[str, Any]], changes: list[dict[str, Any]],
         rows.append({
             "goal": b["goal"],
             "before": {k: b.get(k) for k in ("answer", "basis", "dependsOnRuleOrder", "planWriteConflicts")}
+            | {k: b[k] for k in ("preconditionBlockers",) if k in b}
             | {"cost": (b.get("plan") or {}).get("cost")},
             "after": {k: a.get(k) for k in ("answer", "basis", "dependsOnRuleOrder", "planWriteConflicts")}
+            | {k: a[k] for k in ("preconditionBlockers",) if k in a}
             | {"cost": (a.get("plan") or {}).get("cost"), "plan": a.get("plan")},
             "dependsOnRuleOrder": bool(b["dependsOnRuleOrder"] or a["dependsOnRuleOrder"]),
             "changed": (b["answer"], (b.get("plan") or {}).get("cost")) != (a["answer"], (a.get("plan") or {}).get("cost")),
