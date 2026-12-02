@@ -126,7 +126,8 @@ class TestStdio(unittest.TestCase):
             (base / "note.txt").write_bytes(b"header\r\nready\r\n")
             digest = hashlib.sha256(b"ready\n").hexdigest()
             server = StdioServerParameters(command=sys.executable, args=["-B", "-m", "abacist.mcp_server",
-                                                                        "--root", str(root)], env=source_env)
+                                                                        "--root", str(root), "--anchor-root", str(base)],
+                                           env=source_env)
             command = [sys.executable, "-B", "-m", "abacist.cli", "--root", str(root), "check-anchors"]
             entries = [{"kind": "claim", "id": "c1", "ref": "var.ready", "value": True, "evidence": "observed",
                         "source": "readiness log", "anchors": [{"path": "note.txt", "lines": [2, 2], "sha256": digest},
@@ -142,8 +143,8 @@ class TestStdio(unittest.TestCase):
                     self.assertFalse(mcp.is_error)
                     cli = subprocess.run([*command, handle, "--base-dir", str(base)], env=env, capture_output=True,
                                          check=True, timeout=10)
-                    self.assertEqual(json.loads(cli.stdout), payload(mcp))
-                    self.assertEqual(payload(mcp), {"world": handle, "checks": [
+                    self.assertEqual(json.loads(cli.stdout), mcp.structured_content)
+                    self.assertEqual(mcp.structured_content, {"world": handle, "checks": [
                         {"claim": "c1", "path": "note.txt", "lines": [2, 2], "status": "unchanged", "actualSha256": digest},
                         {"claim": "c1", "path": "missing.txt", "status": "missing"},
                     ]})
@@ -153,9 +154,90 @@ class TestStdio(unittest.TestCase):
                                          timeout=10)
                     self.assertTrue(mcp.is_error)
                     self.assertEqual(cli.returncode, 1)
-                    self.assertEqual(json.loads(cli.stdout)["error"], mcp.content[0].text)
+                    self.assertEqual(json.loads(cli.stdout)["error"], "base_dir must name an existing directory")
+                    self.assertIn("inside an allowed --anchor-root", mcp.content[0].text)
 
             run(go())
+
+    def test_anchor_checks_require_and_enforce_resolved_roots(self) -> None:
+        source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            root = folder / "worlds"
+            first = folder / "sources"
+            nested = first / "nested"
+            second = folder / "second"
+            outside = folder / "sources-other"
+            for directory in (nested, second, outside):
+                directory.mkdir(parents=True)
+                (directory / "note.txt").write_bytes(b"ready\n")
+
+            second_alias = folder / "second-alias"
+            escape = first / "linked"
+            for alias, target in ((second_alias, second), (escape, outside)):
+                if os.name == "nt":
+                    from _winapi import CreateJunction
+                    CreateJunction(str(target), str(alias))
+                else:
+                    alias.symlink_to(target, target_is_directory=True)
+            self.assertTrue((escape / "note.txt").is_file())
+
+            args = ["-B", "-m", "abacist.mcp_server", "--root", str(root)]
+            default = StdioServerParameters(command=sys.executable, args=args, env=source_env)
+            configured = StdioServerParameters(command=sys.executable, env=source_env,
+                                               args=[*args, "--anchor-root", str(first),
+                                                     "--anchor-root", str(second_alias)])
+            digest = hashlib.sha256(b"ready\n").hexdigest()
+            entry = {"kind": "claim", "id": "c1", "ref": "var.ready", "value": True, "evidence": "observed",
+                     "source": "readiness log", "anchors": [{"path": "note.txt", "sha256": digest}]}
+
+            async def go():
+                async with Client(default, read_timeout_seconds=10) as c:
+                    empty = payload(await c.call_tool("world_new", {"title": "root policy"}))["world"]
+                    world = payload(await c.call_tool("world_record", {"world": empty, "entries": [entry]}))["world"]
+                    disabled = await c.call_tool("world_check_anchors", {"world": world, "base_dir": str(nested)})
+                    self.assertTrue(disabled.is_error)
+                    self.assertIn("MCP anchor checks are disabled", disabled.content[0].text)
+                    self.assertIn("Ask the server operator", disabled.content[0].text)
+                    self.assertIn("abacist-mcp --anchor-root <directory>", disabled.content[0].text)
+
+                async with Client(configured, read_timeout_seconds=10) as c:
+                    for directory in (nested, second, second_alias):
+                        with self.subTest(allowed=directory.name):
+                            result = await c.call_tool("world_check_anchors", {"world": world, "base_dir": str(directory)})
+                            self.assertFalse(result.is_error)
+                            self.assertEqual(payload(result), {"world": world, "checks": [
+                                {"claim": "c1", "path": "note.txt", "status": "unchanged", "actualSha256": digest},
+                            ]})
+                    denied_messages = set()
+                    for directory in (outside, outside / "missing", first / ".." / outside.name, escape):
+                        with self.subTest(denied=directory):
+                            result = await c.call_tool("world_check_anchors", {"world": world, "base_dir": str(directory)})
+                            self.assertTrue(result.is_error)
+                            denied_messages.add(result.content[0].text)
+                    self.assertEqual(len(denied_messages), 1)
+                    denial = denied_messages.pop()
+                    self.assertIn("inside an allowed --anchor-root", denial)
+                    self.assertIn("ask the server operator", denial)
+                    self.assertIn("abacist-mcp --anchor-root <directory>", denial)
+
+            run(go())
+
+    def test_stdio_rejects_an_invalid_anchor_root_at_startup(self) -> None:
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            file = folder / "note.txt"
+            file.touch()
+            for invalid in (file, folder / "missing"):
+                with self.subTest(root=invalid.name):
+                    result = subprocess.run([sys.executable, "-B", "-m", "abacist.mcp_server",
+                                             "--root", str(folder / "worlds"), "--anchor-root", str(invalid)],
+                                            env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("--anchor-root must name an existing directory", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
     def test_incomplete_handles_match_cli_errors_and_preserve_history(self) -> None:
         source_env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}

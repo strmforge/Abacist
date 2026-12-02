@@ -23,7 +23,8 @@ if __name__ == "__main__":
 import argparse
 import contextlib
 import hashlib
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 import mcp_types
@@ -34,6 +35,7 @@ from mcp.server.mcpserver.resources import TextResource
 from mcp.shared.exceptions import MCPError
 
 from . import __version__
+from .anchors import resolve_anchor_directory
 from .core import SearchCancelled
 from .mcp_tasks import Jobs, TasksExtension
 from .service import MAX_JOINT_STEPS, SKILLS_DIR, Service, Skill, UsageError, load_skills
@@ -120,15 +122,18 @@ def _tool_errors(fn: Callable[[], Any]) -> Any:
 
 
 def create_server(store: Store | None = None, *, task_after: float = 2.0, task_ttl_ms: int = 3_600_000,
-                  max_running: int = 4, max_waiting: int = 32) -> MCPServer:
+                  max_running: int = 4, max_waiting: int = 32,
+                  anchor_roots: Sequence[str | Path] = ()) -> MCPServer:
     """Build the server.
 
     A search still running after `task_after` seconds becomes an MCP task for clients that
     declare the tasks extension on the call; for other clients it becomes a plain job after
     the call's `wait_seconds`. Jobs and tasks live `task_ttl_ms` from creation. At most
     `max_running` searches compute at once and `max_waiting` more wait in line; beyond that
-    a search is refused as busy.
+    a search is refused as busy. Anchor checks require a directory inside one of
+    the configured `anchor_roots`.
     """
+    allowed_anchor_roots = tuple(resolve_anchor_directory(root, argument="--anchor-root") for root in anchor_roots)
     svc = Service(store or Store())
     jobs = Jobs(ttl_ms=task_ttl_ms, max_running=max_running, max_waiting=max_waiting)
     tasks = TasksExtension(jobs, SEARCH_TOOLS, task_after=task_after)
@@ -178,10 +183,19 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
 
     @server.tool(description=(
         "Check the recorded source anchors in one world revision. Pass the full world handle and an existing "
-        "base_dir on the server's machine. Only files inside that directory are read. Reports each anchor's "
+        "base_dir inside a directory allowed by the server operator with --anchor-root. Only files inside "
+        "that base_dir are read. Reports each anchor's "
         "status and computed hash for readable selections without returning source text or changing the ledger."))
     def world_check_anchors(world: str, base_dir: str) -> dict[str, Any]:
-        return _tool_errors(lambda: svc.world_check_anchors(world, base_dir))
+        def check() -> dict[str, Any]:
+            if not allowed_anchor_roots:
+                raise UsageError(
+                    "MCP anchor checks are disabled. Ask the server operator to add an allowed directory "
+                    "with abacist-mcp --anchor-root <directory>. The option can be repeated."
+                )
+            return svc.world_check_anchors(world, base_dir, allowed_roots=allowed_anchor_roots)
+
+        return _tool_errors(check)
 
     @server.tool(description=(
         "Can a goal be reached from the recorded facts, and how? `goal` is a goal id or "
@@ -275,6 +289,8 @@ def create_server(store: Store | None = None, *, task_after: float = 2.0, task_t
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="abacist-mcp", description="Run Abacist as an MCP server over stdio.")
     parser.add_argument("--root", help="directory holding world files (default: $ABACIST_HOME or ~/.abacist/worlds)")
+    parser.add_argument("--anchor-root", action="append", default=[], metavar="DIR",
+                        help="allow MCP anchor checks inside this directory (repeatable; disabled by default)")
     parser.add_argument("--task-after", type=float, default=2.0, metavar="SECONDS",
                         help="hand a search back as an MCP task after this long, if the client supports tasks "
                              "(default: 2)")
@@ -287,5 +303,9 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--task-after must not be negative")
     if args.max_running < 1 or args.max_waiting < 0:
         parser.error("--max-running must be at least 1 and --max-waiting at least 0")
-    create_server(Store(args.root), task_after=args.task_after, max_running=args.max_running,
-                  max_waiting=args.max_waiting).run("stdio")
+    try:
+        server = create_server(Store(args.root), task_after=args.task_after, max_running=args.max_running,
+                               max_waiting=args.max_waiting, anchor_roots=args.anchor_root)
+    except ValueError as exc:
+        parser.error(str(exc))
+    server.run("stdio")

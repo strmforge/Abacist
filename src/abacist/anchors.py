@@ -80,6 +80,34 @@ def _windows_path(path: str) -> Path:
     return Path(path)
 
 
+def _within_directory(path: Path, directory: Path) -> bool:
+    # Canonical names can be case-sensitive even on Windows.
+    return path.parts[:len(directory.parts)] == directory.parts
+
+
+def resolve_anchor_directory(directory: str | Path, *, argument: str = "base_dir",
+                             allowed_roots: tuple[Path, ...] | None = None) -> Path:
+    """Resolve a source directory once, optionally requiring a configured root."""
+    message = f"{argument} must name an existing directory"
+    if allowed_roots is not None:
+        message += (
+            " inside an allowed --anchor-root. Choose an allowed directory or ask the server operator "
+            "to add one with abacist-mcp --anchor-root <directory>."
+        )
+    try:
+        if not str(directory).strip():
+            raise ValueError
+        resolved = Path(directory).resolve(strict=True)
+        base = _windows_path(str(resolved)) if os.name == "nt" else resolved
+        if allowed_roots is not None and not any(_within_directory(base, root) for root in allowed_roots):
+            raise ValueError
+        if not base.is_dir():
+            raise ValueError
+        return base
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(message) from exc
+
+
 def _opened_windows_path(fd: int) -> Path:
     # Verify where the opened file actually lives before reading from its handle.
     import ctypes
@@ -112,7 +140,7 @@ def _read_source(base: Path, path: str) -> tuple[str, bytes | None]:
                 return "not_a_file", None
         target = candidate.resolve()
         resolved = _windows_path(str(target)) if os.name == "nt" else target
-        if resolved.parts[:len(base.parts)] != base.parts:
+        if not _within_directory(resolved, base):
             return "outside_base", None
         if not stat.S_ISREG(target.stat().st_mode):
             return "not_a_file", None
@@ -120,8 +148,7 @@ def _read_source(base: Path, path: str) -> tuple[str, bytes | None]:
         with source:
             if os.name == "nt":
                 opened = _opened_windows_path(source.fileno())
-                # Both paths are canonical. Compare the actual names, even on case-sensitive NTFS.
-                if opened.parts[:len(base.parts)] != base.parts:
+                if not _within_directory(opened, base):
                     return "outside_base", None
             info = os.fstat(source.fileno())
             if not stat.S_ISREG(info.st_mode):
@@ -160,18 +187,10 @@ def _check(base: Path, anchor: dict[str, Any]) -> dict[str, str]:
     return {"status": status, "actualSha256": actual}
 
 
-def check_anchors(entries: list[dict[str, Any]], base_dir: str) -> list[dict[str, Any]]:
+def check_anchors(entries: list[dict[str, Any]], base_dir: str, *,
+                  allowed_roots: tuple[Path, ...] | None = None) -> list[dict[str, Any]]:
     """Read only the files selected by anchors within the explicitly supplied directory."""
-    try:
-        if not base_dir.strip():
-            raise ValueError
-        base = Path(base_dir).resolve(strict=True)
-        if os.name == "nt":
-            base = _windows_path(str(base))
-        if not base.is_dir():
-            raise ValueError
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError("base_dir must name an existing directory") from exc
+    base = resolve_anchor_directory(base_dir, allowed_roots=allowed_roots)
 
     claims = [entry for entry in entries if entry["kind"] == "claim" and "anchors" in entry]
     errors = [error for claim in claims for error in anchor_errors(claim["anchors"], f"claim {claim['id']}.anchors")]

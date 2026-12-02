@@ -68,6 +68,10 @@ reports each recorded anchor at that revision, including historical claims in th
 It reads only regular files whose resolved paths stay inside `base_dir`, up to 4 MiB per file,
 and leaves the ledger intact.
 
+MCP anchor checks are disabled by default. If the tool rejects your directory, ask the
+server operator to allow it with `abacist-mcp --anchor-root <directory>`. The operator can
+repeat `--anchor-root`. The MCP `base_dir` must resolve to an allowed root or a subdirectory.
+
 The check decodes the file as UTF-8, changes CRLF and lone CR to LF (`\n`), and hashes the
 UTF-8 bytes of the selected lines or the whole file. A selected line includes its LF if it had
 a line ending. A trailing LF adds no extra line. The UTF-8 BOM, if present, is part of the text.

@@ -135,10 +135,11 @@ class Service:
             "warnings": built.warnings,
         }
 
-    def world_check_anchors(self, world: str, base_dir: str) -> dict[str, Any]:
+    def world_check_anchors(self, world: str, base_dir: str, *,
+                            allowed_roots: tuple[Path, ...] | None = None) -> dict[str, Any]:
         handle, entries = self._load_world(world)
         try:
-            checks = check_anchors(entries, base_dir)
+            checks = check_anchors(entries, base_dir, allowed_roots=allowed_roots)
         except ValueError as exc:
             raise UsageError(str(exc)) from exc
         return {"world": handle, "checks": checks}

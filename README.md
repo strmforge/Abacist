@@ -239,8 +239,9 @@ abacist-mcp --root ./worlds
 It speaks MCP over stdio (protocol 2026-07-28, with fallback for older clients through the
 SDK). The fourteen tools are `world_new`, `world_list`, `world_record`, `world_show`, `world_check_anchors`,
 `ask_reachable`, `ask_concurrent`, `ask_without`, `ask_what_if`, `check_constraints`, `simulate`,
-`job_status`, `job_cancel`, `abacist_guide`. Everything works with plain tool calls, so any
-MCP client can use all of it; two MCP extensions improve it where the client supports them.
+`job_status`, `job_cancel`, `abacist_guide`. All fourteen are ordinary MCP tools. Anchor checks
+require an [allowed source directory](#mcp-anchor-directories). Two optional extensions are
+available to hosts that support them.
 
 **Guides.** `abacist_guide` returns the usage guides: `abacist-basics`,
 `abacist-code-changes`, `abacist-story-threads`, `abacist-decisions`. They also ship as skills
@@ -303,6 +304,21 @@ directory, pass the same `--root DIR` to both.
 These commands were checked with Claude Code 2.1.334 (`claude mcp get abacist` reports it
 connected, from Bash and from PowerShell) and Codex CLI 0.172 (the configuration it writes);
 the current stdio test lists all fourteen tools through an MCP client.
+
+### MCP anchor directories
+
+MCP anchor checks are disabled by default. To enable them, use the installed MCP launcher with
+`--anchor-root` as the host's stdio command. This example assumes that `./sources` exists in
+the launch working directory.
+
+```bash
+abacist-mcp --anchor-root ./sources
+```
+
+Repeat `--anchor-root` to allow more directories. The `base_dir` passed to
+`world_check_anchors` must resolve to an allowed root or a subdirectory. If the tool
+rejects your directory, ask the server operator to allow it at startup. This option is part
+of the changes under [Unreleased](CHANGELOG.md#unreleased).
 
 ### Tested hosts
 

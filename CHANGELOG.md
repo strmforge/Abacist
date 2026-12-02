@@ -16,6 +16,9 @@
   optional SHA-256. In `dependsOn`, source claims include their anchor locations. Use
   `abacist check-anchors` or the MCP tool `world_check_anchors` to check source files against
   a pinned world revision without changing the ledger.
+- MCP anchor checks are disabled by default. The server operator can repeat
+  `abacist-mcp --anchor-root DIR` to allow checks in specific directories. The resolved
+  `base_dir` for a check must be at or below an allowed root.
 - The usage guides and README explain when the cost of setting up a ledger is worthwhile
   and when to do the work directly.
 
