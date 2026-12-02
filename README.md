@@ -27,7 +27,8 @@ pip install abacist          # library and the `abacist` command, no dependencie
 pip install "abacist[mcp]"   # adds the MCP server `abacist-mcp` (uses the official MCP Python SDK)
 ```
 
-Python 3.10 or later. Until the first release, install from a clone with `pip install -e ".[mcp]"`.
+Python 3.10 or later. Releases are on [PyPI](https://pypi.org/project/abacist/); to work on the
+code, install from a clone with `pip install -e ".[mcp]"`.
 See [CHANGELOG.md](CHANGELOG.md) for changes since the initial public source version.
 
 ## A small example
