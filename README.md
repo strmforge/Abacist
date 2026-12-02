@@ -224,11 +224,41 @@ position, and can be cancelled while they wait. When 32 are already waiting (`--
 a new search is refused at once with a "busy" tool error, rather than left waiting until the
 client times out.
 
-Example client configuration (adjust to your host):
+### Connect a host
+
+With [uv](https://docs.astral.sh/uv/) installed, a host can start the server straight from PyPI;
+the first start downloads it, later starts use uv's cache.
+
+Claude Code:
+
+```bash
+claude mcp add abacist -- uvx --from "abacist[mcp]" abacist-mcp
+```
+
+Codex CLI:
+
+```bash
+codex mcp add abacist -- uvx --from "abacist[mcp]" abacist-mcp
+```
+
+In PowerShell, quote the separator, or PowerShell drops it: `claude mcp add abacist '--' uvx --from "abacist[mcp]" abacist-mcp`
+(the same for `codex mcp add`). `codex exec` cannot ask before a tool call; allow the tools for
+such a run with `-c mcp_servers.abacist.default_tools_approval_mode="approve"`.
+
+Other hosts take the same command in their MCP configuration:
 
 ```json
-{"mcpServers": {"abacist": {"command": "abacist-mcp", "args": ["--root", "/path/to/worlds"]}}}
+{"mcpServers": {"abacist": {"command": "uvx", "args": ["--from", "abacist[mcp]", "abacist-mcp"]}}}
 ```
+
+Without uv, `pip install "abacist[mcp]"` and use `abacist-mcp` as the command. Worlds are kept
+in `$ABACIST_HOME`, or `~/.abacist/worlds` when it is unset; the `abacist` command uses the same
+directory, so a world built over MCP can be continued from the command line. To use another
+directory, pass the same `--root DIR` to both.
+
+These commands were checked with Claude Code 2.1.334 (`claude mcp get abacist` reports it
+connected, from Bash and from PowerShell) and Codex CLI 0.172 (the configuration it writes);
+started the same way, the server listed all thirteen tools to an MCP client.
 
 ### Tested hosts
 
