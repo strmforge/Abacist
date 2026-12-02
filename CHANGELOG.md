@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-02)
 
 - Reachability answers now put goal-related gaps in `missingFacts` and the remaining gaps
   in `otherMissingFacts`. Consumers that need the former broad list should read both fields.

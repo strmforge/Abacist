@@ -317,8 +317,7 @@ abacist-mcp --anchor-root ./sources
 
 Repeat `--anchor-root` to allow more directories. The `base_dir` passed to
 `world_check_anchors` must resolve to an allowed root or a subdirectory. If the tool
-rejects your directory, ask the server operator to allow it at startup. This option is part
-of the changes under [Unreleased](CHANGELOG.md#unreleased).
+rejects your directory, ask the server operator to allow it at startup. This option was added in 0.2.0.
 
 ### Tested hosts
 

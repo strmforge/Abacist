@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "abacist"
-version = "0.1.0"
+version = "0.2.0"
 description = "A deterministic reasoning ledger for AI agents: record facts with their evidence, then ask what is reachable, what is missing, and what an answer rests on."
 readme = "README.md"
 license = "Apache-2.0"

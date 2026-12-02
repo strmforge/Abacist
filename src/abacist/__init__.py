@@ -47,4 +47,4 @@ from .schemas import ActionSchema, ParamDomain, ground_all, ground_schema
 from .store import StaleRevision, Store, UnknownWorld, parse_handle
 from .world import Built, WorldError, build, revisions, validate_entries
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
